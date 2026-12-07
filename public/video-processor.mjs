@@ -19,6 +19,63 @@ export function resolveQuantizerForBitrate(bitrate) {
   return 16; // 高画質 (20 Mbps 相当)
 }
 
+/** 書き出す映像の色情報。BT.709 のリミテッドレンジ（16–235）。転送特性は従来の出力と同じ sRGB のまま。 */
+export const EXPORT_COLOR_SPACE = Object.freeze({
+  primaries: 'bt709',
+  transfer: 'iec61966-2-1',
+  matrix: 'bt709',
+  fullRange: false,
+});
+
+/**
+ * RGBA を BT.709 リミテッドレンジの I420（Y 16–235 / CbCr 16–240・色差は 2×2 平均）へ変換する。
+ * RGB のままエンコーダへ渡すと、環境によってはフルレンジ（0–255）の YUV がタグなしで書き出され、
+ * プレイヤーがリミテッドレンジとして伸ばして表示するため白飛び・黒つぶれする（Windows のブラウザ版）。
+ * ここで変換を済ませておけば、エンコーダや ffmpeg の有無によらず同じ値が書き出される。
+ * width / height は偶数であること。
+ */
+export function rgbaToI420Bt709Limited(rgba, width, height) {
+  const ySize = width * height;
+  const cW = width >> 1;
+  const cH = height >> 1;
+  const out = new Uint8Array(ySize + 2 * cW * cH);
+  const uOff = ySize;
+  const vOff = ySize + cW * cH;
+  // Y' = 0.2126R + 0.7152G + 0.0722B を 16–235 へ、Cb/Cr を 128±112 へ
+  const KY_R = (0.2126 * 219) / 255;
+  const KY_G = (0.7152 * 219) / 255;
+  const KY_B = (0.0722 * 219) / 255;
+  const KU_R = (-0.2126 / 1.8556) * (224 / 255);
+  const KU_G = (-0.7152 / 1.8556) * (224 / 255);
+  const KU_B = (0.9278 / 1.8556) * (224 / 255);
+  const KV_R = (0.7874 / 1.5748) * (224 / 255);
+  const KV_G = (-0.7152 / 1.5748) * (224 / 255);
+  const KV_B = (-0.0722 / 1.5748) * (224 / 255);
+
+  for (let y = 0; y < height; y++) {
+    let i = y * width * 4;
+    let o = y * width;
+    for (let x = 0; x < width; x++, i += 4, o++) {
+      out[o] = 16 + KY_R * rgba[i] + KY_G * rgba[i + 1] + KY_B * rgba[i + 2] + 0.5;
+    }
+  }
+  for (let cy = 0; cy < cH; cy++) {
+    const row0 = cy * 2 * width * 4;
+    const row1 = row0 + width * 4;
+    for (let cx = 0; cx < cW; cx++) {
+      const a = row0 + cx * 8;
+      const b = row1 + cx * 8;
+      const r = (rgba[a] + rgba[a + 4] + rgba[b] + rgba[b + 4]) * 0.25;
+      const g = (rgba[a + 1] + rgba[a + 5] + rgba[b + 1] + rgba[b + 5]) * 0.25;
+      const bl = (rgba[a + 2] + rgba[a + 6] + rgba[b + 2] + rgba[b + 6]) * 0.25;
+      const c = cy * cW + cx;
+      out[uOff + c] = 128 + KU_R * r + KU_G * g + KU_B * bl + 0.5;
+      out[vOff + c] = 128 + KV_R * r + KV_G * g + KV_B * bl + 0.5;
+    }
+  }
+  return out;
+}
+
 /** 書き出し冒頭でビットレート指定が効いているかを測る長さ（秒）。 */
 export const BITRATE_PROBE_SECONDS = 2;
 /** 実測が目標のこの割合を下回ったら「ビットレート指定が無視されている」とみなす。 */
@@ -236,7 +293,7 @@ export async function processEntireVideo({
     const pass = {
       mode,
       quantizer: mode === 'quantizer' ? resolveQuantizerForBitrate(bitrate) : null,
-      muxer: new Mp4VideoMuxer({ width: encW, height: encH, fps }),
+      muxer: new Mp4VideoMuxer({ width: encW, height: encH, fps, colorSpace: EXPORT_COLOR_SPACE }),
       encodedBytes: 0,
       error: null,
       encoder: null,
@@ -270,10 +327,6 @@ export async function processEntireVideo({
   captureCanvas.height = encH;
   const captureCtx = captureCanvas.getContext('2d', { willReadFrequently: true });
 
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = encW;
-  outCanvas.height = encH;
-  const outCtx = outCanvas.getContext('2d');
 
   const keyInterval = Math.max(1, Math.round(fps));
   const frameDurationUs = Math.round(1_000_000 / fps);
@@ -294,7 +347,6 @@ export async function processEntireVideo({
       const frameData = captureCtx.getImageData(0, 0, encW, encH);
       const cleanedRgba = await cleanFrameFn(new Uint8ClampedArray(frameData.data), encW, encH);
 
-      outCtx.putImageData(new ImageData(cleanedRgba, encW, encH), 0, 0);
 
       // Respect encoder backpressure so large videos never exhaust GPU memory
       while (pass.encoder.encodeQueueSize > 6) {
@@ -302,9 +354,14 @@ export async function processEntireVideo({
       }
 
       const timestampUs = Math.round((f * 1_000_000) / fps);
-      const vf = new VideoFrame(outCanvas, {
+      // RGB のキャンバスではなく、こちらで変換済みのリミテッドレンジ I420 を渡す（色の範囲を環境任せにしない）
+      const vf = new VideoFrame(rgbaToI420Bt709Limited(cleanedRgba, encW, encH), {
+        format: 'I420',
+        codedWidth: encW,
+        codedHeight: encH,
         timestamp: timestampUs,
         duration: frameDurationUs,
+        colorSpace: EXPORT_COLOR_SPACE,
       });
       try {
         const encodeOpts = { keyFrame: f % keyInterval === 0 };
