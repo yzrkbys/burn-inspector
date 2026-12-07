@@ -12,7 +12,11 @@ import {
   runBilateralCpu,
 } from '../public/compute-core.mjs';
 import { Mp4VideoMuxer, concatBytes } from '../public/mp4-muxer.mjs';
-import { resolveQuantizerForBitrate, shouldFallbackToQuantizer } from '../public/video-processor.mjs';
+import {
+  resolveQuantizerForBitrate,
+  shouldFallbackToQuantizer,
+  rgbaToI420Bt709Limited,
+} from '../public/video-processor.mjs';
 import { normalizeVideoBufferForBrowser, remuxOriginalAudioBuffers } from '../media-helpers.mjs';
 import {
   compareSemver,
@@ -548,4 +552,25 @@ test('shouldFallbackToQuantizer switches only when the encoder ignores the reque
   // degenerate input never triggers a restart
   assert.equal(shouldFallbackToQuantizer({ encodedBytes: 0, frames: 0, fps: 24, targetBitrate: 50_000_000 }), false);
   assert.equal(shouldFallbackToQuantizer({ encodedBytes: 0, frames: 48, fps: 0, targetBitrate: 50_000_000 }), false);
+});
+
+test('rgbaToI420Bt709Limited maps RGB to BT.709 limited-range I420', () => {
+  const solid = (r, g, b) => {
+    const px = new Uint8ClampedArray(4 * 4 * 4);
+    for (let i = 0; i < 16; i++) px.set([r, g, b, 255], i * 4);
+    const yuv = rgbaToI420Bt709Limited(px, 4, 4);
+    assert.equal(yuv.length, 16 + 4 + 4);
+    return [yuv[0], yuv[16], yuv[20]];
+  };
+  assert.deepEqual(solid(255, 255, 255), [235, 128, 128]); // white stays at 235, not 255
+  assert.deepEqual(solid(0, 0, 0), [16, 128, 128]); // black stays at 16, not 0
+  assert.deepEqual(solid(128, 128, 128), [126, 128, 128]);
+  assert.deepEqual(solid(255, 0, 0), [63, 102, 240]);
+  assert.deepEqual(solid(0, 0, 255), [32, 240, 118]);
+
+  // chroma is the 2x2 average: left half red, right half blue
+  const px = new Uint8ClampedArray(4 * 2 * 4);
+  for (let y = 0; y < 2; y++) for (let x = 0; x < 4; x++) px.set(x < 2 ? [255, 0, 0, 255] : [0, 0, 255, 255], (y * 4 + x) * 4);
+  const yuv = rgbaToI420Bt709Limited(px, 4, 2);
+  assert.deepEqual([...yuv.slice(8)], [102, 240, 240, 118]);
 });
