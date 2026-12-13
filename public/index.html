@@ -57,9 +57,13 @@
             <input type="radio" name="view-mode" value="cleaned">
             <span>⑤ 除去結果そのもの（1:1）</span>
           </label>
+          <label class="mode-pill">
+            <input type="radio" name="view-mode" value="regime">
+            <span>⑥ 空間画風・保護マップ</span>
+          </label>
           <label class="mode-pill" id="pill-molmo-mask" hidden>
             <input type="radio" name="view-mode" value="molmo-mask">
-            <span>⑥ AIマスク領域（強除去／保護）</span>
+            <span>⑦ AIマスク領域（強除去／保護）</span>
           </label>
         </div>
 
@@ -176,9 +180,38 @@
 
       <section class="panel-card">
         <h2>2. 横縞・色滲みクレンジング</h2>
-        <p class="panel-desc">主線・文字・輪郭を保護したまま、塗り内部の微細な色滲み縞だけをローカル除去します。</p>
+        <p class="panel-desc">被写体のセル塗りと主線なし背景（雲・風景・筆致）を空間識別し、ディテールを守りながら生成焼け縞を除去します。</p>
 
-        <div class="metrics-grid" aria-label="平坦領域のノイズ計測スコア">
+        <fieldset class="style-mode-fieldset">
+          <legend>画風・領域適応モード</legend>
+          <div class="style-mode-grid">
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="hybrid" class="visually-hidden" checked>
+              <span>自動・空間ハイブリッド</span>
+            </label>
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="anime-cel" class="visually-hidden">
+              <span>全面セル塗り</span>
+            </label>
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="illustration-watercolor" class="visually-hidden">
+              <span>イラスト・水彩</span>
+            </label>
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="oil-impasto" class="visually-hidden">
+              <span>油絵・厚塗り</span>
+            </label>
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="photoreal" class="visually-hidden">
+              <span>実写・フォト</span>
+            </label>
+          </div>
+          <p class="style-mode-summary" id="style-mode-summary" role="status">
+            被写体（主線包囲セル）と背景（雲・グラデ・微細テクスチャ）をピクセル単位で自動分離します
+          </p>
+        </fieldset>
+
+        <div class="metrics-grid metrics-grid-3" aria-label="平坦領域のノイズ計測とディテール保持スコア">
           <div class="metric-box">
             <span class="metric-title">横縞色滲み指数</span>
             <strong class="metric-val" id="metric-stripe">— → —</strong>
@@ -186,6 +219,10 @@
           <div class="metric-box">
             <span class="metric-title">平坦部 色差σ</span>
             <strong class="metric-val" id="metric-chroma">— → —</strong>
+          </div>
+          <div class="metric-box">
+            <span class="metric-title">ディテール保持率</span>
+            <strong class="metric-val" id="metric-detail">—</strong>
           </div>
         </div>
 

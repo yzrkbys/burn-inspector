@@ -3,7 +3,9 @@ import {
   renderSineBandingCheck,
   samplePatchMedianRgb,
   computeBurnMetrics,
+  computeDetailRetention,
   runBilateralCpu,
+  STYLE_MODES,
 } from './compute-core.mjs';
 import {
   processEntireVideo,
@@ -57,6 +59,8 @@ const els = {
   spotList: document.getElementById('spot-list'),
   metricStripe: document.getElementById('metric-stripe'),
   metricChroma: document.getElementById('metric-chroma'),
+  metricDetail: document.getElementById('metric-detail'),
+  styleModeSummary: document.getElementById('style-mode-summary'),
   rngRadius: document.getElementById('rng-radius'),
   outRadius: document.getElementById('out-radius'),
   rngChromaSigma: document.getElementById('rng-chroma-sigma'),
@@ -115,6 +119,10 @@ const state = {
   cleanedRgba: null,
   naturalBoostRgba: null,
   isolatedMapRgba: null,
+  regimeMapRgba: null,
+  celAreaPct: 0,
+  baseDetailRetentionPct: null,
+  styleMode: STYLE_MODES.HYBRID,
   molmoMaskRgba: null,
   molmoStrongRgba: null,
   molmoGrounding: null,
@@ -201,6 +209,9 @@ try {
       new Uint8ClampedArray(data.cleanedBuffer),
       new Uint8ClampedArray(data.naturalBoostBuffer),
       new Uint8ClampedArray(data.isolatedMapBuffer),
+      data.regimeMapBuffer ? new Uint8ClampedArray(data.regimeMapBuffer) : null,
+      data.celAreaPct ?? 0,
+      data.detailRetentionPct ?? null,
       data.beforeMetrics,
       data.afterMetrics,
       `${data.backend} (${data.elapsedMs} ms)`
@@ -232,27 +243,68 @@ function cleanSingleFrameBatch(rgba, width, height, options) {
   return Promise.resolve(out.cleanedRgba);
 }
 
-function updateMetricsReadout(beforeMetrics, afterMetrics) {
+const STYLE_MODE_DESCRIPTIONS = {
+  [STYLE_MODES.ANIME_CEL]: '全面セル塗り: 主線を保護しつつ、背景を含むすべての平坦面の色滲み・微細ムラを強く平滑化します',
+  [STYLE_MODES.ILLUSTRATION_WATERCOLOR]: 'イラスト・水彩: 淡い雲・空グラデ・画用紙の紙目を保持し、明暗境界の色越境を防ぎます',
+  [STYLE_MODES.OIL_IMPASTO]: '油絵・厚塗り: 筆致の輝度凹凸を100%保持し、異方性ゲートで2D色タッチを守りつつ横縞のみ除去します',
+  [STYLE_MODES.PHOTOREAL]: '実写・フォト: 肌理・センサー粒子・遠景の雲や草木の構造を保持し、横縞バンディングのみ除去します',
+};
+
+function updateStyleSummaryText() {
+  if (!els.styleModeSummary) return;
+  if (state.styleMode === STYLE_MODES.HYBRID) {
+    if (!state.origRgba) {
+      els.styleModeSummary.textContent =
+        '被写体（主線包囲セル）と背景（雲・グラデ・微細テクスチャ）をピクセル単位で自動分離します';
+    } else {
+      const celPct = state.celAreaPct.toFixed(1);
+      const bgPct = Math.max(0, 100 - state.celAreaPct).toFixed(1);
+      els.styleModeSummary.textContent = `空間自動分離: セル塗り領域 ${celPct}% ／ 背景・雲・ディテール保護 ${bgPct}%`;
+    }
+  } else {
+    els.styleModeSummary.textContent = STYLE_MODE_DESCRIPTIONS[state.styleMode] || '';
+  }
+}
+
+function updateMetricsReadout(beforeMetrics, afterMetrics, detailRetentionPct = null) {
   if (!beforeMetrics || !afterMetrics) return;
   const sBefore = beforeMetrics.stripeScore;
   const sAfter = afterMetrics.stripeScore;
   const dropPct = sBefore > 0.01 ? Math.round(((sBefore - sAfter) / sBefore) * 100) : 0;
   els.metricStripe.textContent = `${sBefore.toFixed(2)} → ${sAfter.toFixed(2)} (${dropPct >= 0 ? '-' : '+'}${Math.abs(dropPct)}%)`;
   els.metricChroma.textContent = `${beforeMetrics.chromaStd.toFixed(2)} → ${afterMetrics.chromaStd.toFixed(2)}`;
+  if (els.metricDetail && detailRetentionPct !== null) {
+    els.metricDetail.textContent = `${detailRetentionPct.toFixed(1)}%`;
+  }
 }
 
-function applyComputedBuffers(cleaned, boost, map, beforeMetrics, afterMetrics, statusLabel) {
+function applyComputedBuffers(
+  cleaned,
+  boost,
+  map,
+  regimeMap,
+  celAreaPct,
+  detailRetentionPct,
+  beforeMetrics,
+  afterMetrics,
+  statusLabel
+) {
   state.baseGentleCleanedRgba = cleaned;
   state.naturalBoostRgba = boost;
   state.isolatedMapRgba = map;
+  state.regimeMapRgba = regimeMap;
+  state.celAreaPct = celAreaPct;
+  state.baseDetailRetentionPct = detailRetentionPct;
   state.beforeMetrics = beforeMetrics;
   state.baseAfterMetrics = afterMetrics;
+
+  updateStyleSummaryText();
 
   if (state.molmoGrounding && state.molmoStrongRgba) {
     reapplyMolmoSynthesis();
   } else {
     state.cleanedRgba = cleaned;
-    updateMetricsReadout(beforeMetrics, afterMetrics);
+    updateMetricsReadout(beforeMetrics, afterMetrics, detailRetentionPct);
   }
 
   els.engineStatus.textContent = statusLabel;
@@ -277,6 +329,7 @@ function getOptionsFromControls() {
     dither: els.chkDither.checked,
     flattenBg: els.chkFlattenBg.checked,
     bgTolerance: 16,
+    styleMode: state.styleMode,
   };
 }
 
@@ -308,6 +361,9 @@ function triggerCompute() {
         out.cleanedRgba,
         out.naturalBoostRgba,
         out.isolatedMapRgba,
+        out.regimeMapRgba,
+        out.celAreaPct,
+        out.detailRetentionPct,
         out.beforeMetrics,
         out.afterMetrics,
         `CPU Main (${ms} ms)`
@@ -495,6 +551,7 @@ function renderActiveView() {
     map: 'グレー正規化マップ',
     sine: 'サイン波検査',
     cleaned: state.molmoGrounding ? 'Molmo 3 ディープ除去後' : '除去後 (After)',
+    regime: '空間画風マップ（水色:セル / 橙:背景・細部保護）',
     'molmo-mask': 'AIマスク（桃:強除去 / 緑:保護）',
   };
   if (els.afterModeBadge) {
@@ -517,6 +574,8 @@ function renderActiveView() {
       pixels = renderSineBandingCheck(activeSource, w, h, 10);
     } else if (state.viewMode === 'cleaned') {
       pixels = state.cleanedRgba || state.origRgba;
+    } else if (state.viewMode === 'regime') {
+      pixels = state.regimeMapRgba || state.origRgba;
     } else if (state.viewMode === 'molmo-mask') {
       pixels = state.molmoMaskRgba || state.origRgba;
     }
@@ -582,6 +641,7 @@ function captureCurrentVideoFrame({ runClean = true } = {}) {
     state.cleanedRgba = null;
     state.naturalBoostRgba = null;
     state.isolatedMapRgba = null;
+    state.regimeMapRgba = null;
   }
 
   updateOrigOverlayCanvas();
@@ -825,6 +885,7 @@ async function loadImageSource(blobOrUrl, nameHint = 'image.png', mimeHint = '')
   state.cleanedRgba = null;
   state.naturalBoostRgba = null;
   state.isolatedMapRgba = null;
+  state.regimeMapRgba = null;
 
   els.emptyPrompt.hidden = true;
   els.viewportFrame.hidden = false;
@@ -1189,7 +1250,7 @@ function clearMolmoState(restoreGentle = false) {
 
   if (restoreGentle && state.baseGentleCleanedRgba) {
     state.cleanedRgba = state.baseGentleCleanedRgba;
-    updateMetricsReadout(state.beforeMetrics, state.baseAfterMetrics);
+    updateMetricsReadout(state.beforeMetrics, state.baseAfterMetrics, state.baseDetailRetentionPct);
     els.engineStatus.textContent = '通常クレンジングへ復帰';
     renderActiveView();
   }
@@ -1216,7 +1277,8 @@ function reapplyMolmoSynthesis() {
   state.molmoMaskRgba = res.maskOverlayRgba;
 
   const afterMetrics = computeBurnMetrics(res.hybridCleanedRgba, state.width, state.height);
-  updateMetricsReadout(state.beforeMetrics, afterMetrics);
+  const detailPct = computeDetailRetention(state.origRgba, res.hybridCleanedRgba, state.width, state.height);
+  updateMetricsReadout(state.beforeMetrics, afterMetrics, detailPct);
   return res;
 }
 
@@ -1233,8 +1295,9 @@ async function rebuildMolmoStrongAndSynthesize() {
       chromaSigma: Number(els.rngMolmoSigma?.value || 11.5),
       passes: 3,
       dither: els.chkDither.checked,
-      flattenBg: els.chkMolmoBg ? els.chkMolmoBg.checked : true,
+      flattenBg: els.chkFlattenBg.checked,
       bgTolerance: 16,
+      styleMode: STYLE_MODES.ANIME_CEL,
     }
   );
   state.molmoStrongRgba = strongRgba;
@@ -1470,6 +1533,16 @@ document.querySelectorAll('input[name="view-mode"]').forEach((radio) => {
     if (radio.checked) {
       state.viewMode = radio.value;
       renderActiveView();
+    }
+  });
+});
+
+document.querySelectorAll('input[name="style-mode"]').forEach((radio) => {
+  radio.addEventListener('change', () => {
+    if (radio.checked) {
+      state.styleMode = radio.value;
+      updateStyleSummaryText();
+      triggerCompute();
     }
   });
 });

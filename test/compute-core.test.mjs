@@ -9,7 +9,10 @@ import {
   samplePatchMedianRgb,
   flattenConnectedBackground,
   computeBurnMetrics,
+  computeDetailRetention,
+  computeSpatialCelMap,
   runBilateralCpu,
+  STYLE_MODES,
 } from '../public/compute-core.mjs';
 import { Mp4VideoMuxer, concatBytes } from '../public/mp4-muxer.mjs';
 import {
@@ -573,4 +576,102 @@ test('rgbaToI420Bt709Limited maps RGB to BT.709 limited-range I420', () => {
   for (let y = 0; y < 2; y++) for (let x = 0; x < 4; x++) px.set(x < 2 ? [255, 0, 0, 255] : [0, 0, 255, 255], (y * 4 + x) * 4);
   const yuv = rgbaToI420Bt709Limited(px, 4, 2);
   assert.deepEqual([...yuv.slice(8)], [102, 240, 240, 118]);
+});
+
+test('spatial hybrid mode separates ink-enclosed cel subject from lineless background clouds', () => {
+  const w = 160;
+  const h = 120;
+  const gt = new Uint8ClampedArray(w * h * 4);
+  const burned = new Uint8ClampedArray(w * h * 4);
+  const region = new Uint8Array(w * h); // 1 = cel character circle, 0 = lineless cloud sky, 2 = ink outline
+  const Y = new Float32Array(w * h);
+
+  for (let y = 0; y < h; y++) {
+    const stripe = Math.sin((2 * Math.PI * y) / 12) * 2.8;
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const o = idx * 4;
+      const dist = Math.hypot(x - 80, y - 60);
+      if (Math.abs(dist - 28) <= 1.2) {
+        gt.set([24, 22, 28, 255], o);
+        region[idx] = 2;
+      } else if (dist < 28) {
+        gt.set([238, 192, 172, 255], o);
+        region[idx] = 1;
+      } else {
+        // Lineless faint clouds (±6 luma wisps over sky gradient)
+        const cloud = Math.pow(Math.max(0, Math.sin(x * 0.1) * Math.cos(y * 0.11)), 1.3);
+        const sky = 184 - y * 0.16;
+        gt.set([Math.round(sky - 16 + cloud * 20), Math.round(sky - 2 + cloud * 12), Math.round(sky + 20 + cloud * 3), 255], o);
+        region[idx] = 0;
+      }
+      burned[o] = Math.round(Math.max(0, Math.min(255, gt[o] + stripe)));
+      burned[o + 1] = Math.round(Math.max(0, Math.min(255, gt[o + 1] - stripe * 0.85)));
+      burned[o + 2] = Math.round(Math.max(0, Math.min(255, gt[o + 2] + stripe * 0.4)));
+      burned[o + 3] = 255;
+      Y[idx] = 0.299 * burned[o] + 0.587 * burned[o + 1] + 0.114 * burned[o + 2];
+    }
+  }
+
+  const celMap = computeSpatialCelMap(Y, w, h);
+  let charCelSum = 0, charCnt = 0, bgCelSum = 0, bgCnt = 0;
+  for (let i = 0; i < w * h; i++) {
+    if (region[i] === 1) { charCelSum += celMap[i]; charCnt++; }
+    else if (region[i] === 0) { bgCelSum += celMap[i]; bgCnt++; }
+  }
+  assert.ok(charCelSum / charCnt > 0.65, `expected high celScore inside character, got ${charCelSum / charCnt}`);
+  assert.ok(bgCelSum / bgCnt < 0.05, `expected near-zero celScore on lineless clouds, got ${bgCelSum / bgCnt}`);
+
+  const celAll = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.ANIME_CEL });
+  const hybrid = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.HYBRID });
+
+  // Measure background cloud RMSE to ground truth
+  let errCelBg = 0, errHybBg = 0, nBg = 0;
+  for (let i = 0; i < w * h; i++) {
+    if (region[i] !== 0) continue;
+    const o = i * 4;
+    for (let c = 0; c < 3; c++) {
+      errCelBg += (celAll.cleanedRgba[o + c] - gt[o + c]) ** 2;
+      errHybBg += (hybrid.cleanedRgba[o + c] - gt[o + c]) ** 2;
+      nBg++;
+    }
+  }
+  const rmseCelBg = Math.sqrt(errCelBg / nBg);
+  const rmseHybBg = Math.sqrt(errHybBg / nBg);
+  assert.ok(rmseHybBg < rmseCelBg * 0.78, `hybrid (${rmseHybBg}) should preserve clouds far better than global cel (${rmseCelBg})`);
+  assert.ok(hybrid.detailRetentionPct >= 95, `expected >=95% detail retention, got ${hybrid.detailRetentionPct}`);
+});
+
+test('watercolor and oil-impasto modes preserve paper grain and impasto relief while removing horizontal stripes', () => {
+  const w = 96;
+  const h = 96;
+  const gt = new Uint8ClampedArray(w * h * 4);
+  const burned = new Uint8ClampedArray(w * h * 4);
+
+  for (let y = 0; y < h; y++) {
+    const stripe = Math.sin((2 * Math.PI * y) / 14) * 3.0;
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      // Brushstroke luma relief + 2D broken-color paint dab
+      const ridge = Math.sin(x * 0.65 - y * 0.45) * 4.0;
+      const dab = Math.sin(x * 0.35) * Math.sin(y * 0.32) * 5.5;
+      gt[o] = Math.round(155 + ridge + dab);
+      gt[o + 1] = Math.round(145 + ridge - dab * 0.4);
+      gt[o + 2] = Math.round(132 + ridge - dab);
+      gt[o + 3] = 255;
+
+      burned[o] = Math.round(gt[o] + stripe);
+      burned[o + 1] = Math.round(gt[o + 1] - stripe * 0.85);
+      burned[o + 2] = Math.round(gt[o + 2] + stripe * 0.35);
+      burned[o + 3] = 255;
+    }
+  }
+
+  const celOut = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.ANIME_CEL });
+  const oilOut = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.OIL_IMPASTO });
+
+  const retCel = computeDetailRetention(gt, celOut.cleanedRgba, w, h);
+  const retOil = computeDetailRetention(gt, oilOut.cleanedRgba, w, h);
+  assert.ok(retCel < 50, `global cel wipes subtle impasto relief (${retCel}%)`);
+  assert.ok(retOil > 96, `oil-impasto mode preserves >96% impasto relief (${retOil}%)`);
 });

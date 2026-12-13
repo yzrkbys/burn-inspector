@@ -421,12 +421,25 @@ export function synthesizeMolmoHybridClean({
     let qTail = 0;
     const trySeedBg = (idx) => {
       if (visitedBg[idx] || edgeStop[idx]) return;
+      const cy = (idx / width) | 0;
+      const cx = idx - cy * width;
+      // Only treat outer background as flat solid backdrop if locally smooth (protects lineless clouds & foliage!)
+      const xL = Math.max(0, cx - 3);
+      const xR = Math.min(width - 1, cx + 3);
+      const yU = Math.max(0, cy - 3);
+      const yD = Math.min(height - 1, cy + 3);
+      if (
+        Math.abs(luma[cy * width + xR] - luma[cy * width + xL]) > 2.2 ||
+        Math.abs(luma[yD * width + cx] - luma[yU * width + cx]) > 3.2
+      ) {
+        return;
+      }
       const o = idx * 4;
       const d =
         Math.abs(origRgba[o] - bgR) +
         Math.abs(origRgba[o + 1] - bgG) +
         Math.abs(origRgba[o + 2] - bgB);
-      if (d <= 48) {
+      if (d <= 24) {
         visitedBg[idx] = 1;
         bgQueue[qTail++] = idx;
       }
