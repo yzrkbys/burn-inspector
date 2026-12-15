@@ -10,7 +10,7 @@ import {
   flattenConnectedBackground,
   computeBurnMetrics,
   computeDetailRetention,
-  computeSpatialCelMap,
+  computeStructureProtectionMap,
   runBilateralCpu,
   STYLE_MODES,
 } from '../public/compute-core.mjs';
@@ -578,67 +578,101 @@ test('rgbaToI420Bt709Limited maps RGB to BT.709 limited-range I420', () => {
   assert.deepEqual([...yuv.slice(8)], [102, 240, 240, 118]);
 });
 
-test('spatial hybrid mode separates ink-enclosed cel subject from lineless background clouds', () => {
-  const w = 160;
-  const h = 120;
+test('structure-guided hybrid mode cleans BOTH ink-enclosed and lineless open cel (1D stripes + 2D color bleed) at full cel strength while preserving faint lineless clouds and paper grain', () => {
+  const w = 180;
+  const h = 140;
   const gt = new Uint8ClampedArray(w * h * 4);
   const burned = new Uint8ClampedArray(w * h * 4);
-  const region = new Uint8Array(w * h); // 1 = cel character circle, 0 = lineless cloud sky, 2 = ink outline
+  // 0 = faint lineless sky clouds, 1 = ink-enclosed cel, 2 = lineless open cel + shadow step, 3 = paper grain/foliage, 9 = ink line
+  const zone = new Uint8Array(w * h);
   const Y = new Float32Array(w * h);
 
   for (let y = 0; y < h; y++) {
-    const stripe = Math.sin((2 * Math.PI * y) / 12) * 2.8;
+    const stripe = Math.sin((2 * Math.PI * y) / 13) * 2.8;
+    const lumaBand = Math.sin((2 * Math.PI * y) / 17) * 1.1;
     for (let x = 0; x < w; x++) {
       const idx = y * w + x;
       const o = idx * 4;
-      const dist = Math.hypot(x - 80, y - 60);
-      if (Math.abs(dist - 28) <= 1.2) {
-        gt.set([24, 22, 28, 255], o);
-        region[idx] = 2;
-      } else if (dist < 28) {
-        gt.set([238, 192, 172, 255], o);
-        region[idx] = 1;
+      // 2D isotropic mottled color bleed (`色滲み`)
+      const blotch = Math.sin(x * 0.22 + 0.7) * Math.cos(y * 0.24 - 0.3) * 3.2;
+
+      if (x < 60 && y > 70) {
+        const shadow = x > 32 ? -22 : 0;
+        gt.set([235 + shadow, 228 + shadow, 234 + shadow, 255], o);
+        zone[idx] = 2;
+      } else if (Math.hypot(x - 130, y - 95) < 26) {
+        if (Math.abs(Math.hypot(x - 130, y - 95) - 25) < 1.3) {
+          gt.set([25, 22, 28, 255], o);
+          zone[idx] = 9;
+        } else {
+          gt.set([238, 192, 172, 255], o);
+          zone[idx] = 1;
+        }
+      } else if (y < 68) {
+        const cloud = Math.pow(Math.max(0, Math.sin(x * 0.095) * Math.cos(y * 0.11)), 1.25);
+        const sky = 182 - y * 0.15;
+        gt.set([Math.round(sky - 18 + cloud * 22), Math.round(sky - 2 + cloud * 14), Math.round(sky + 22 + cloud * 3), 255], o);
+        zone[idx] = 0;
       } else {
-        // Lineless faint clouds (±6 luma wisps over sky gradient)
-        const cloud = Math.pow(Math.max(0, Math.sin(x * 0.1) * Math.cos(y * 0.11)), 1.3);
-        const sky = 184 - y * 0.16;
-        gt.set([Math.round(sky - 16 + cloud * 20), Math.round(sky - 2 + cloud * 12), Math.round(sky + 20 + cloud * 3), 255], o);
-        region[idx] = 0;
+        const grain = (Math.sin(x * 1.1 + y * 0.7) + Math.cos(x * 0.6 - y * 1.2)) * 2.1;
+        gt.set([Math.round(142 + grain), Math.round(158 + grain * 1.05), Math.round(134 + grain * 0.9), 255], o);
+        zone[idx] = 3;
       }
-      burned[o] = Math.round(Math.max(0, Math.min(255, gt[o] + stripe)));
-      burned[o + 1] = Math.round(Math.max(0, Math.min(255, gt[o + 1] - stripe * 0.85)));
-      burned[o + 2] = Math.round(Math.max(0, Math.min(255, gt[o + 2] + stripe * 0.4)));
+
+      const isLine = zone[idx] === 9;
+      const bS = isLine ? 0 : stripe + blotch;
+      const bL = isLine ? 0 : lumaBand;
+      burned[o] = Math.round(Math.max(0, Math.min(255, gt[o] + bS + bL)));
+      burned[o + 1] = Math.round(Math.max(0, Math.min(255, gt[o + 1] - bS * 0.85 + bL)));
+      burned[o + 2] = Math.round(Math.max(0, Math.min(255, gt[o + 2] + bS * 0.35 + bL)));
       burned[o + 3] = 255;
       Y[idx] = 0.299 * burned[o] + 0.587 * burned[o + 1] + 0.114 * burned[o + 2];
     }
   }
 
-  const celMap = computeSpatialCelMap(Y, w, h);
-  let charCelSum = 0, charCnt = 0, bgCelSum = 0, bgCnt = 0;
+  const keepMap = computeStructureProtectionMap(Y, w, h, 5.5, STYLE_MODES.HYBRID);
+  let enclosedKeep = 0, enclosedN = 0, openCelKeep = 0, openCelN = 0, grainKeep = 0, grainN = 0;
   for (let i = 0; i < w * h; i++) {
-    if (region[i] === 1) { charCelSum += celMap[i]; charCnt++; }
-    else if (region[i] === 0) { bgCelSum += celMap[i]; bgCnt++; }
+    if (zone[i] === 1) { enclosedKeep += keepMap[i]; enclosedN++; }
+    else if (zone[i] === 2) { openCelKeep += keepMap[i]; openCelN++; }
+    else if (zone[i] === 3) { grainKeep += keepMap[i]; grainN++; }
   }
-  assert.ok(charCelSum / charCnt > 0.65, `expected high celScore inside character, got ${charCelSum / charCnt}`);
-  assert.ok(bgCelSum / bgCnt < 0.05, `expected near-zero celScore on lineless clouds, got ${bgCelSum / bgCnt}`);
+  assert.ok(enclosedKeep / enclosedN < 0.05, `enclosed cel must receive full cel cleanup, got keep=${enclosedKeep / enclosedN}`);
+  assert.ok(openCelKeep / openCelN < 0.05, `lineless open cel must also receive full cel cleanup, got keep=${openCelKeep / openCelN}`);
+  assert.ok(grainKeep / grainN > 0.75, `2D paper grain/foliage must receive strong protection, got keep=${grainKeep / grainN}`);
 
   const celAll = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.ANIME_CEL });
   const hybrid = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.HYBRID });
 
-  // Measure background cloud RMSE to ground truth
-  let errCelBg = 0, errHybBg = 0, nBg = 0;
-  for (let i = 0; i < w * h; i++) {
-    if (region[i] !== 0) continue;
-    const o = i * 4;
-    for (let c = 0; c < 3; c++) {
-      errCelBg += (celAll.cleanedRgba[o + c] - gt[o + c]) ** 2;
-      errHybBg += (hybrid.cleanedRgba[o + c] - gt[o + c]) ** 2;
-      nBg++;
+  const rmseZone = (rgba, z) => {
+    let err = 0, cnt = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (zone[i] !== z) continue;
+      const o = i * 4;
+      for (let c = 0; c < 3; c++) {
+        err += (rgba[o + c] - gt[o + c]) ** 2;
+        cnt++;
+      }
     }
-  }
-  const rmseCelBg = Math.sqrt(errCelBg / nBg);
-  const rmseHybBg = Math.sqrt(errHybBg / nBg);
-  assert.ok(rmseHybBg < rmseCelBg * 0.78, `hybrid (${rmseHybBg}) should preserve clouds far better than global cel (${rmseCelBg})`);
+    return Math.sqrt(err / cnt);
+  };
+
+  // 1) Both ink-enclosed AND lineless open cel (with 2D color bleed!) must match ANIME_CEL within 0.05 RMSE
+  const rmseCelOpen = rmseZone(celAll.cleanedRgba, 2);
+  const rmseHybOpen = rmseZone(hybrid.cleanedRgba, 2);
+  assert.ok(
+    rmseHybOpen <= rmseCelOpen + 0.05,
+    `hybrid (${rmseHybOpen}) must match full cel (${rmseCelOpen}) on lineless cel + 2D color bleed`
+  );
+
+  // 2) Faint lineless clouds and 2D paper grain must be preserved dramatically better than global ANIME_CEL
+  const rmseCelCloud = rmseZone(celAll.cleanedRgba, 0);
+  const rmseHybCloud = rmseZone(hybrid.cleanedRgba, 0);
+  assert.ok(rmseHybCloud < rmseCelCloud * 0.72, `hybrid (${rmseHybCloud}) should preserve clouds far better than global cel (${rmseCelCloud})`);
+
+  const rmseCelGrain = rmseZone(celAll.cleanedRgba, 3);
+  const rmseHybGrain = rmseZone(hybrid.cleanedRgba, 3);
+  assert.ok(rmseHybGrain < rmseCelGrain * 0.65, `hybrid (${rmseHybGrain}) should preserve 2D grain far better than global cel (${rmseCelGrain})`);
   assert.ok(hybrid.detailRetentionPct >= 95, `expected >=95% detail retention, got ${hybrid.detailRetentionPct}`);
 });
 

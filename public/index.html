@@ -59,7 +59,7 @@
           </label>
           <label class="mode-pill">
             <input type="radio" name="view-mode" value="regime">
-            <span>⑥ 空間画風・保護マップ</span>
+            <span>⑥ 構造ガイド・保護マップ</span>
           </label>
           <label class="mode-pill" id="pill-molmo-mask" hidden>
             <input type="radio" name="view-mode" value="molmo-mask">
@@ -180,14 +180,14 @@
 
       <section class="panel-card">
         <h2>2. 横縞・色滲みクレンジング</h2>
-        <p class="panel-desc">被写体のセル塗りと主線なし背景（雲・風景・筆致）を空間識別し、ディテールを守りながら生成焼け縞を除去します。</p>
+        <p class="panel-desc">輝度ガイド色差回帰と2D水平構造分離により、主線の有無を問わず平坦・セル面の色滲みと横縞を強力除去しつつ、淡い雲・紙目・筆致を保護します。</p>
 
         <fieldset class="style-mode-fieldset">
           <legend>画風・領域適応モード</legend>
           <div class="style-mode-grid">
             <label class="style-chip">
               <input type="radio" name="style-mode" value="hybrid" class="visually-hidden" checked>
-              <span>自動・空間ハイブリッド</span>
+              <span>自動・構造ガイド汎用</span>
             </label>
             <label class="style-chip">
               <input type="radio" name="style-mode" value="anime-cel" class="visually-hidden">
@@ -207,7 +207,7 @@
             </label>
           </div>
           <p class="style-mode-summary" id="style-mode-summary" role="status">
-            被写体（主線包囲セル）と背景（雲・グラデ・微細テクスチャ）をピクセル単位で自動分離します
+            平坦・セル面（主線の有無不問）の1D横縞＋2D色滲みを全力除去しつつ、雲・紙目・微細構造を輝度ガイドで自動保護します
           </p>
         </fieldset>
 

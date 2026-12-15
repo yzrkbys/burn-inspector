@@ -217,6 +217,12 @@ try {
       `${data.backend} (${data.elapsedMs} ms)`
     );
   });
+  computeWorker.addEventListener('error', () => {
+    computeWorker = null;
+    if (state.origRgba && !state.isBatchRunning) {
+      triggerCompute();
+    }
+  });
 } catch {
   computeWorker = null;
 }
@@ -244,10 +250,10 @@ function cleanSingleFrameBatch(rgba, width, height, options) {
 }
 
 const STYLE_MODE_DESCRIPTIONS = {
-  [STYLE_MODES.ANIME_CEL]: '全面セル塗り: 主線を保護しつつ、背景を含むすべての平坦面の色滲み・微細ムラを強く平滑化します',
-  [STYLE_MODES.ILLUSTRATION_WATERCOLOR]: 'イラスト・水彩: 淡い雲・空グラデ・画用紙の紙目を保持し、明暗境界の色越境を防ぎます',
-  [STYLE_MODES.OIL_IMPASTO]: '油絵・厚塗り: 筆致の輝度凹凸を100%保持し、異方性ゲートで2D色タッチを守りつつ横縞のみ除去します',
-  [STYLE_MODES.PHOTOREAL]: '実写・フォト: 肌理・センサー粒子・遠景の雲や草木の構造を保持し、横縞バンディングのみ除去します',
+  [STYLE_MODES.ANIME_CEL]: '全面セル塗り: 主線を保護しつつ、すべての領域の1D横縞・2D色滲み・微細ムラを最大強度で平滑化します',
+  [STYLE_MODES.ILLUSTRATION_WATERCOLOR]: 'イラスト・水彩: 輝度ガイド色差回帰で淡い雲・空グラデの色越境を防ぎ、画用紙の紙目と横縞除去を両立します',
+  [STYLE_MODES.OIL_IMPASTO]: '油絵・厚塗り: 筆致の輝度凹凸を保持し、異方性ゲートで等輝度2D色タッチを守りつつ1D横縞のみ除去します',
+  [STYLE_MODES.PHOTOREAL]: '実写・フォト: 肌理・センサー粒子・遠景の雲や草木を輝度ガイドで保護しつつ、生成焼け横縞と色ムラを除去します',
 };
 
 function updateStyleSummaryText() {
@@ -255,11 +261,11 @@ function updateStyleSummaryText() {
   if (state.styleMode === STYLE_MODES.HYBRID) {
     if (!state.origRgba) {
       els.styleModeSummary.textContent =
-        '被写体（主線包囲セル）と背景（雲・グラデ・微細テクスチャ）をピクセル単位で自動分離します';
+        '平坦・セル面（主線の有無不問）の1D横縞＋2D色滲みを全力除去しつつ、雲・紙目・微細構造を輝度ガイドで自動保護します';
     } else {
-      const celPct = state.celAreaPct.toFixed(1);
-      const bgPct = Math.max(0, 100 - state.celAreaPct).toFixed(1);
-      els.styleModeSummary.textContent = `空間自動分離: セル塗り領域 ${celPct}% ／ 背景・雲・ディテール保護 ${bgPct}%`;
+      const flatPct = state.celAreaPct.toFixed(1);
+      const structPct = Math.max(0, 100 - state.celAreaPct).toFixed(1);
+      els.styleModeSummary.textContent = `構造自動分離: 平坦・セル全力除去 ${flatPct}% ／ 雲・微細構造ガイド保護 ${structPct}%`;
     }
   } else {
     els.styleModeSummary.textContent = STYLE_MODE_DESCRIPTIONS[state.styleMode] || '';
@@ -551,7 +557,7 @@ function renderActiveView() {
     map: 'グレー正規化マップ',
     sine: 'サイン波検査',
     cleaned: state.molmoGrounding ? 'Molmo 3 ディープ除去後' : '除去後 (After)',
-    regime: '空間画風マップ（水色:セル / 橙:背景・細部保護）',
+    regime: '構造ガイドマップ（水色:全力除去 / 橙:雲・細部ガイド保護 / 白:主線）',
     'molmo-mask': 'AIマスク（桃:強除去 / 緑:保護）',
   };
   if (els.afterModeBadge) {

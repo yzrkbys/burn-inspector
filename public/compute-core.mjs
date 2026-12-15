@@ -1,7 +1,14 @@
 /**
  * Pure CPU reference & utility functions for chromatic stripe / AI burn inspection and removal,
- * with per-pixel spatial hybrid adaptation (8-directional ink-enclosure ray-cast + luma decoupling +
- * cross-bilateral cloud guard + horizontal stripe anisotropy selectivity).
+ * powered by a Structure-Guided Unified Debander:
+ *  1. Multi-scale horizontal 2D structure detection (coprime meso-scale + micro-grain probes along row y,
+ *     strictly invariant to 1D horizontal stripes and independent of ink-line enclosure).
+ *  2. Coherence-gated 1D horizontal luma stripe cancellation (`rowY - muY`).
+ *  3. Centered-moment Luminance-Guided Local Linear Chroma Regression
+ *     (`Cb_hat = mu_Cb + (Cov(Y, Cb) / (Var(Y) + eps)) * (Y_clean - mu_Y)`),
+ *     removing both 1D stripes and 2D mottled color bleed (`色滲み`) at full strength on flat/cel
+ *     surfaces (with or without outlines) while preventing color bleed across faint lineless clouds and washes.
+ *
  * Shared between Web Worker CPU fallback and Node.js unit tests.
  */
 
@@ -14,60 +21,66 @@ export const STYLE_MODES = Object.freeze({
 });
 
 /**
- * Resolves the two endpoint parameter regimes (cel endpoint vs painterly/photo/cloud endpoint)
- * for a given `styleMode`. In `hybrid` mode, each pixel interpolates smoothly between
- * `bgProfile` (when `celScore == 0`) and `celProfile` (when `celScore == 1`), modulated by local 2D texture.
+ * Resolves physical structure-separation & guided-chroma parameters for a given `styleMode`.
+ * - `HYBRID` (Auto Structure-Guided): Full cel-strength 1D+2D bleed & luma cleanup on all flat/smooth regions
+ *   (characters, hair, clothes, AND open lineless backgrounds), while automatically preserving faint clouds,
+ *   sky gradients, paper grain, foliage, and fine textures via meso/micro 2D horizontal structure + Y->Chroma guidance.
  */
-export function resolveStyleEndpoints(styleMode = STYLE_MODES.HYBRID, lumaSigma = 5.5) {
-  const celEndpoint = {
-    lumaPreserve: 0.06,
-    chromaGuideLumaSigma: lumaSigma,
-    stripeSelectivity: 0.0,
-  };
-
+export function resolveStyleProfile(styleMode = STYLE_MODES.HYBRID) {
   if (styleMode === STYLE_MODES.ANIME_CEL) {
     return {
-      useSpatialRayCast: false,
-      fixedCelScore: 1.0,
-      celEndpoint: { lumaPreserve: 0.0, chromaGuideLumaSigma: lumaSigma, stripeSelectivity: 0.0 },
-      bgEndpoint: { lumaPreserve: 0.0, chromaGuideLumaSigma: lumaSigma, stripeSelectivity: 0.0 },
+      mesoFloor: 999.0,
+      mesoCeil: 1000.0,
+      microFloor: 999.0,
+      microCeil: 1000.0,
+      epsGuide: 64.0,
+      dabSelectivity: 0.0,
+      minDetailKeep: 0.0,
     };
   }
   if (styleMode === STYLE_MODES.ILLUSTRATION_WATERCOLOR) {
-    const ep = {
-      lumaPreserve: 0.94,
-      chromaGuideLumaSigma: Math.min(lumaSigma, 2.9),
-      stripeSelectivity: 0.58,
+    return {
+      mesoFloor: 0.65,
+      mesoCeil: 1.65,
+      microFloor: 0.85,
+      microCeil: 1.85,
+      epsGuide: 2.0,
+      dabSelectivity: 0.0,
+      minDetailKeep: 0.25,
     };
-    return { useSpatialRayCast: false, fixedCelScore: 0.0, celEndpoint, bgEndpoint: ep };
   }
   if (styleMode === STYLE_MODES.OIL_IMPASTO) {
-    const ep = {
-      lumaPreserve: 1.0,
-      chromaGuideLumaSigma: Math.min(lumaSigma, 3.4),
-      stripeSelectivity: 0.78,
+    return {
+      mesoFloor: 0.55,
+      mesoCeil: 1.45,
+      microFloor: 0.75,
+      microCeil: 1.70,
+      epsGuide: 1.8,
+      dabSelectivity: 0.75,
+      minDetailKeep: 0.82,
     };
-    return { useSpatialRayCast: false, fixedCelScore: 0.0, celEndpoint, bgEndpoint: ep };
   }
   if (styleMode === STYLE_MODES.PHOTOREAL) {
-    const ep = {
-      lumaPreserve: 0.95,
-      chromaGuideLumaSigma: Math.min(lumaSigma, 2.8),
-      stripeSelectivity: 0.68,
+    return {
+      mesoFloor: 0.70,
+      mesoCeil: 1.70,
+      microFloor: 0.85,
+      microCeil: 1.85,
+      epsGuide: 2.0,
+      dabSelectivity: 0.12,
+      minDetailKeep: 0.30,
     };
-    return { useSpatialRayCast: false, fixedCelScore: 0.0, celEndpoint, bgEndpoint: ep };
   }
 
-  // Default: STYLE_MODES.HYBRID — per-pixel spatial interpolation between Cel Subject and Cloud/Detail-Safe BG
+  // Default: STYLE_MODES.HYBRID (Auto Structure-Guided General Mode)
   return {
-    useSpatialRayCast: true,
-    fixedCelScore: 0.0,
-    celEndpoint,
-    bgEndpoint: {
-      lumaPreserve: 0.93,
-      chromaGuideLumaSigma: Math.min(lumaSigma, 2.8),
-      stripeSelectivity: 0.62,
-    },
+    mesoFloor: 0.95,
+    mesoCeil: 2.15,
+    microFloor: 1.15,
+    microCeil: 1.95,
+    epsGuide: 3.0,
+    dabSelectivity: 0.0,
+    minDetailKeep: 0.0,
   };
 }
 
@@ -245,7 +258,7 @@ export function computeDetailRetention(origRgba, cleanedRgba, width, height) {
       const oL = 0.299 * origRgba[iL2] + 0.587 * origRgba[iL2 + 1] + 0.114 * origRgba[iL2 + 2];
       const oR = 0.299 * origRgba[iR2] + 0.587 * origRgba[iR2 + 1] + 0.114 * origRgba[iR2 + 2];
       const origStruct = Math.abs(oR - oL);
-      if (origStruct < 1.5) continue; // Ignore sub-LSB dither floor
+      if (origStruct < 1.5) continue;
 
       const cL = 0.299 * cleanedRgba[iL2] + 0.587 * cleanedRgba[iL2 + 1] + 0.114 * cleanedRgba[iL2 + 2];
       const cR = 0.299 * cleanedRgba[iR2] + 0.587 * cleanedRgba[iR2 + 1] + 0.114 * cleanedRgba[iR2 + 2];
@@ -319,112 +332,100 @@ export function computeBurnMetrics(rgba, width, height) {
   };
 }
 
-const RAY_DIRS = [
-  [1, 0], [-1, 0], [0, 1], [0, -1],
-  [1, 1], [-1, 1], [1, -1], [-1, -1],
-];
+/**
+ * Precomputes 1D 5-tap edge-stopped horizontal smoothed luminance `hSmoothY`.
+ * - Dampens single-pixel quantization jitter on flat cel areas (< 0.35 LSB)
+ * - Remains 100% invariant to 1D horizontal stripes `S(y)` (which are constant along row `y`)
+ * - Preserves 2D meso-scale clouds, washes, and brushstrokes without crossing sharp ink lines.
+ */
+export function computeHorizontalPreSmoothY(Y, width, height, lumaSigma = 5.5) {
+  const hSmoothY = new Float32Array(width * height);
+  const edgeLimit = lumaSigma * 1.4;
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const c0 = Y[row + x];
+      let s = c0 * 2.0;
+      let w = 2.0;
+      for (let dx = -2; dx <= 2; dx++) {
+        if (dx === 0) continue;
+        const nx = Math.max(0, Math.min(width - 1, x + dx));
+        const nyVal = Y[row + nx];
+        if (Math.abs(nyVal - c0) < edgeLimit) {
+          const kw = Math.abs(dx) === 1 ? 1.5 : 1.0;
+          s += nyVal * kw;
+          w += kw;
+        }
+      }
+      hSmoothY[row + x] = s / w;
+    }
+  }
+  return hSmoothY;
+}
+
+const MESO_PROBES = [-17, -11, -7, -4, 4, 7, 11, 17];
+const MICRO_CENTERS = [-5, -2, 0, 2, 5];
 
 /**
- * Computes per-pixel Spatial Cel-Enclosure Score `celScore[idx] in [0, 1]` using an
- * 8-directional ink-enclosure ray-cast:
- *  - `1.0` => Interior of an ink-outlined flat cel-shaded subject (character face, blouse, clothes)
- *  - `0.0` => Open / lineless background (clouds, sky gradients, watercolor, oil impasto, photo)
- *
- * Uses a resolution-scaled ray stride (with 3x3 dilated ink walls so stepped rays never jump over
- * 1px line art!) to maintain fast, scale-consistent O(N) runtime up to 4K.
+ * Computes per-pixel 2D Structure Protection weight `keepY[idx] in [0, 1]` directly from
+ * multi-scale horizontal luminance structure (zero dependence on ink outlines):
+ *  - `0.0` => Flat / smooth cel or gradient surface (100% full-strength 1D+2D chroma & luma clean)
+ *  - `1.0` => Coherent 2D cloud, paper grain, foliage, brushstroke, or skin-pore structure
+ *             (2D luma preserved + Luminance-Guided Linear Chroma regression prevents color bleed)
  */
-export function computeSpatialCelMap(Y, width, height) {
-  const n = width * height;
-  const rawInk = new Uint8Array(n);
+export function computeStructureProtectionMap(Y, width, height, lumaSigma = 5.5, styleMode = STYLE_MODES.HYBRID) {
+  const profile = resolveStyleProfile(styleMode);
+  const hSmoothY = computeHorizontalPreSmoothY(Y, width, height, lumaSigma);
+  const keepMap = new Float32Array(width * height);
+  const inv2MesoAff = 1.0 / (2.0 * (lumaSigma * 0.85) ** 2);
+  const inv2MicroAff = 1.0 / (2.0 * (lumaSigma * 0.85) ** 2);
+  const mesoSpan = Math.max(0.1, profile.mesoCeil - profile.mesoFloor);
+  const microSpan = Math.max(0.1, profile.microCeil - profile.microFloor);
 
-  for (let y = 2; y < height - 2; y++) {
-    const row = y * width;
-    for (let x = 2; x < width - 2; x++) {
-      const idx = row + x;
-      const c = Y[idx];
-      const darkH = Y[idx - 2] - c > 18 && Y[idx + 2] - c > 18;
-      const darkV = Y[idx - 2 * width] - c > 18 && Y[idx + 2 * width] - c > 18;
-      const sharpStep =
-        c < 75 &&
-        Math.abs(Y[idx + 1] - Y[idx - 1]) + Math.abs(Y[idx + width] - Y[idx - width]) > 38;
-      if (darkH || darkV || sharpStep) {
-        rawInk[idx] = 1;
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = rowOff + x;
+      const cY = Y[idx];
+      const cHsY = hSmoothY[idx];
+
+      let mesoSum = 0.0;
+      let mesoW = 0.0;
+      for (let k = 0; k < 8; k++) {
+        const nx = Math.max(0, Math.min(width - 1, x + MESO_PROBES[k]));
+        const d = Math.abs(hSmoothY[rowOff + nx] - cHsY);
+        const wAff = Math.exp(-(d * d) * inv2MesoAff);
+        mesoSum += d * wAff;
+        mesoW += wAff;
       }
+      const mesoMad = mesoW > 0.25 ? mesoSum / mesoW : 0.0;
+      const mesoKeep = Math.min(1.0, Math.max(0.0, (mesoMad - profile.mesoFloor) / mesoSpan));
+
+      let microSum = 0.0;
+      let microW = 0.0;
+      for (let k = 0; k < 5; k++) {
+        const cOff = x + MICRO_CENTERS[k];
+        const nxL = Math.max(0, Math.min(width - 1, cOff - 1));
+        const nxR = Math.max(0, Math.min(width - 1, cOff + 1));
+        const yL = Y[rowOff + nxL];
+        const yR = Y[rowOff + nxR];
+        const rawDiff = Math.max(Math.abs(yL - cY), Math.abs(yR - cY));
+        const wAff = Math.exp(-(rawDiff * rawDiff) * inv2MicroAff);
+        microSum += Math.abs(yR - yL) * 0.75 * wAff;
+        microW += wAff;
+      }
+      const microMad = microW > 0.25 ? microSum / microW : 0.0;
+      const microKeep = Math.min(1.0, Math.max(0.0, (microMad - profile.microFloor) / microSpan));
+
+      keepMap[idx] = Math.max(profile.minDetailKeep, mesoKeep, microKeep);
     }
   }
-
-  const rayStep = Math.max(1, Math.min(4, Math.round(Math.min(width, height) / 260)));
-  // Dilate ink walls by (rayStep - 1) so stepped rays cannot jump over thin 1px outlines
-  let isInk = rawInk;
-  if (rayStep > 1) {
-    const dil = new Uint8Array(n);
-    const r = Math.min(2, rayStep - 1);
-    for (let y = r; y < height - r; y++) {
-      for (let x = r; x < width - r; x++) {
-        if (!rawInk[y * width + x]) continue;
-        for (let dy = -r; dy <= r; dy++) {
-          const rb = (y + dy) * width;
-          for (let dx = -r; dx <= r; dx++) {
-            dil[rb + x + dx] = 1;
-          }
-        }
-      }
-    }
-    isInk = dil;
-  }
-
-  const maxReachPx = Math.round(Math.min(width, height) * 0.45);
-  const maxSteps = Math.max(16, Math.min(96, Math.ceil(maxReachPx / rayStep)));
-  const celScore = new Float32Array(n);
-
-  for (let y = 1; y < height - 1; y++) {
-    const row = y * width;
-    for (let x = 1; x < width - 1; x++) {
-      const idx = row + x;
-      if (rawInk[idx]) {
-        celScore[idx] = 0;
-        continue;
-      }
-      const c0 = Y[idx];
-      const hSpan = Math.min(3, x, width - 1 - x);
-      const hDiff = Math.abs(Y[idx + hSpan] - Y[idx - hSpan]);
-      if (hDiff > 4.5) {
-        celScore[idx] = 0;
-        continue;
-      }
-
-      let enclosedDirs = 0;
-      for (let d = 0; d < 8; d++) {
-        const dx = RAY_DIRS[d][0] * rayStep;
-        const dy = RAY_DIRS[d][1] * rayStep;
-        let rx = x;
-        let ry = y;
-        let hitInk = false;
-        for (let s = 1; s <= maxSteps; s++) {
-          rx += dx;
-          ry += dy;
-          if (rx < 0 || rx >= width || ry < 0 || ry >= height) break;
-          const rIdx = ry * width + rx;
-          if (isInk[rIdx]) {
-            hitInk = true;
-            break;
-          }
-          if (Math.abs(Y[rIdx] - c0) > 11.0) {
-            break;
-          }
-        }
-        if (hitInk) enclosedDirs++;
-      }
-
-      celScore[idx] = Math.min(1, Math.max(0, (enclosedDirs - 3.5) / 2.5));
-    }
-  }
-  return celScore;
+  return keepMap;
 }
 
 /**
- * Full CPU implementation of the style-adaptive & spatially hybrid edge/detail-preserving
- * bilateral analyzer & cleanser. Matches the WebGPU compute shader math closely.
+ * Full CPU implementation of the Structure-Guided Unified Debander & Burn Analyzer.
+ * Matches the WebGPU compute shader math closely (including centered-moment covariance).
  */
 export function runBilateralCpu(srcRgba, width, height, options = {}) {
   const {
@@ -442,27 +443,34 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
     styleMode = STYLE_MODES.HYBRID,
   } = options;
 
-  const endpoints = resolveStyleEndpoints(styleMode, lumaSigma);
+  const profile = resolveStyleProfile(styleMode);
   const totalPasses = Math.max(1, Math.min(3, Math.round(passes)));
-
-  // Precompute Spatial Cel Map once on the input luminance field
   const pixelCount = width * height;
-  const origY = new Float32Array(pixelCount);
-  for (let i = 0; i < pixelCount; i++) {
-    const o = i * 4;
-    origY[i] = 0.299 * srcRgba[o] + 0.587 * srcRgba[o + 1] + 0.114 * srcRgba[o + 2];
-  }
-  const celMap = endpoints.useSpatialRayCast ? computeSpatialCelMap(origY, width, height) : null;
 
-  let celPixelAccum = 0;
-  if (celMap) {
-    for (let i = 0; i < pixelCount; i++) {
-      if (celMap[i] >= 0.5) celPixelAccum++;
-    }
-  } else if (endpoints.fixedCelScore >= 0.5) {
-    celPixelAccum = pixelCount;
+  const inv2YL2 = 1.0 / (2.0 * lumaSigma * lumaSigma);
+  const inv2C2 = 1.0 / (2.0 * chromaSigma * chromaSigma);
+  const spatialSigma = radius * 0.7;
+  const inv2S2 = 1.0 / (2.0 * spatialSigma * spatialSigma);
+  const inv2MesoAff = 1.0 / (2.0 * (lumaSigma * 0.85) ** 2);
+  const inv2MicroAff = 1.0 / (2.0 * (lumaSigma * 0.85) ** 2);
+  const mesoSpan = Math.max(0.1, profile.mesoCeil - profile.mesoFloor);
+  const microSpan = Math.max(0.1, profile.microCeil - profile.microFloor);
+
+  const offsets = [];
+  for (let d = -radius; d <= radius; d += stride) offsets.push(d);
+  const nOff = offsets.length;
+  const spatialWeights1D = new Float32Array(nOff);
+  const spatialWeights2D = new Float32Array(nOff * nOff);
+  for (let i = 0; i < nOff; i++) {
+    spatialWeights1D[i] = Math.exp(-(offsets[i] * offsets[i]) * inv2S2);
   }
-  const celAreaPct = Number(((celPixelAccum / Math.max(1, pixelCount)) * 100).toFixed(1));
+  for (let iy = 0; iy < nOff; iy++) {
+    for (let ix = 0; ix < nOff; ix++) {
+      const dy = offsets[iy];
+      const dx = offsets[ix];
+      spatialWeights2D[iy * nOff + ix] = Math.exp(-(dx * dx + dy * dy) * inv2S2);
+    }
+  }
 
   const runSinglePass = (inRgba, applyDither, buildMaps) => {
     const Y = new Float32Array(pixelCount);
@@ -478,6 +486,8 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
       Cb[i] = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0;
       Cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0;
     }
+
+    const hSmoothY = computeHorizontalPreSmoothY(Y, width, height, lumaSigma);
 
     let sY = null;
     let sCb = null;
@@ -502,47 +512,33 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
       }
     }
 
-    const inv2YL2 = 1.0 / (2.0 * lumaSigma * lumaSigma);
-    const inv2C2 = 1.0 / (2.0 * chromaSigma * chromaSigma);
-    const spatialSigma = radius * 0.7;
-    const inv2S2 = 1.0 / (2.0 * spatialSigma * spatialSigma);
-
-    const offsets = [];
-    for (let d = -radius; d <= radius; d += stride) offsets.push(d);
-    const nOff = offsets.length;
-    const spatialWeights = new Float32Array(nOff * nOff);
-    for (let iy = 0; iy < nOff; iy++) {
-      for (let ix = 0; ix < nOff; ix++) {
-        const dy = offsets[iy];
-        const dx = offsets[ix];
-        spatialWeights[iy * nOff + ix] = Math.exp(-(dx * dx + dy * dy) * inv2S2);
-      }
-    }
-
     const cleaned = new Uint8ClampedArray(pixelCount * 4);
     const naturalBoost = buildMaps ? new Uint8ClampedArray(pixelCount * 4) : null;
     const isolatedMap = buildMaps ? new Uint8ClampedArray(pixelCount * 4) : null;
     const regimeMap = buildMaps ? new Uint8ClampedArray(pixelCount * 4) : null;
-
-    const { celEndpoint, bgEndpoint, fixedCelScore } = endpoints;
+    let flatCleanPixels = 0;
 
     for (let y = 0; y < height; y++) {
       const ym1 = Math.max(0, y - 1);
       const yp1 = Math.min(height - 1, y + 1);
+      const rowOff = y * width;
+
       for (let x = 0; x < width; x++) {
-        const idx = y * width + x;
+        const idx = rowOff + x;
         const cY = Y[idx];
+        const cHsY = hSmoothY[idx];
         const cCb = Cb[idx];
         const cCr = Cr[idx];
 
+        // 1. Sharp Edge / Line-art protection (3x3 local dynamic range)
         let yMin = 255.0;
         let yMax = 0.0;
         const xm1 = Math.max(0, x - 1);
         const xp1 = Math.min(width - 1, x + 1);
         for (let yy = ym1; yy <= yp1; yy++) {
-          const rowOff = yy * width;
+          const rO = yy * width;
           for (let xx = xm1; xx <= xp1; xx++) {
-            const v = Y[rowOff + xx];
+            const v = Y[rO + xx];
             if (v < yMin) yMin = v;
             if (v > yMax) yMax = v;
           }
@@ -550,25 +546,137 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
         const localRange = yMax - yMin;
         const edgeProtect = Math.min(1.0, Math.max(0.0, (localRange - 8.0) / 10.0));
 
-        const cel = celMap ? celMap[idx] : fixedCelScore;
-        // Local micro-relief boost inside non-cel zones (extra protection on oil impasto / heavy foliage)
-        const reliefBoost = (1.0 - cel) * Math.min(1.0, Math.max(0.0, (localRange - 2.5) / 6.0));
-        const lumaPreserve = Math.min(
-          1.0,
-          bgEndpoint.lumaPreserve * (1.0 - cel) + celEndpoint.lumaPreserve * cel + reliefBoost * 0.07
-        );
-        const chromaGuideSigma =
-          bgEndpoint.chromaGuideLumaSigma * (1.0 - cel) + celEndpoint.chromaGuideLumaSigma * cel;
-        const stripeSelectivity = Math.min(
-          0.85,
-          bgEndpoint.stripeSelectivity * (1.0 - cel) + celEndpoint.stripeSelectivity * cel + reliefBoost * 0.14
-        );
-        const inv2CL2 = 1.0 / (2.0 * chromaGuideSigma * chromaGuideSigma);
+        // 2. Multi-scale Horizontal 2D Structure Detection (strictly invariant to 1D horizontal stripes!)
+        let mesoSum = 0.0;
+        let mesoW = 0.0;
+        for (let k = 0; k < 8; k++) {
+          const nx = Math.max(0, Math.min(width - 1, x + MESO_PROBES[k]));
+          const d = Math.abs(hSmoothY[rowOff + nx] - cHsY);
+          const wAff = Math.exp(-(d * d) * inv2MesoAff);
+          mesoSum += d * wAff;
+          mesoW += wAff;
+        }
+        const mesoMad = mesoW > 0.25 ? mesoSum / mesoW : 0.0;
+        const mesoKeep = Math.min(1.0, Math.max(0.0, (mesoMad - profile.mesoFloor) / mesoSpan));
 
-        // Horizontal vs Vertical Chroma Anisotropy Gate (luma-affinity weighted so nearby dark line art
-        // or silhouette boundaries never poison vHoriz and leave residual stripes along hair/crease edges!):
-        let stripeGate = 1.0;
-        if (stripeSelectivity > 0.005) {
+        let microSum = 0.0;
+        let microW = 0.0;
+        for (let k = 0; k < 5; k++) {
+          const cOff = x + MICRO_CENTERS[k];
+          const nxL = Math.max(0, Math.min(width - 1, cOff - 1));
+          const nxR = Math.max(0, Math.min(width - 1, cOff + 1));
+          const yL = Y[rowOff + nxL];
+          const yR = Y[rowOff + nxR];
+          const rawDiff = Math.max(Math.abs(yL - cY), Math.abs(yR - cY));
+          const wAff = Math.exp(-(rawDiff * rawDiff) * inv2MicroAff);
+          microSum += Math.abs(yR - yL) * 0.75 * wAff;
+          microW += wAff;
+        }
+        const microMad = microW > 0.25 ? microSum / microW : 0.0;
+        const microKeep = Math.min(1.0, Math.max(0.0, (microMad - profile.microFloor) / microSpan));
+
+        const keepY = Math.max(profile.minDetailKeep, mesoKeep, microKeep);
+        if (keepY < 0.5) {
+          flatCleanPixels++;
+        }
+
+        // 3. 1D Horizontal Row Bilateral Estimator `rowY` (same row y)
+        let rowAccDY = 0.0;
+        let rowWSum = 0.0;
+        for (let ix = 0; ix < nOff; ix++) {
+          let nx = x + offsets[ix];
+          if (nx < 0) nx = -nx;
+          else if (nx >= width) nx = 2 * width - 2 - nx;
+          nx = Math.max(0, Math.min(width - 1, nx));
+
+          const nIdx = rowOff + nx;
+          const dY = Y[nIdx] - cY;
+          const dCb = Cb[nIdx] - cCb;
+          const dCr = Cr[nIdx] - cCr;
+          const expo = -(dY * dY) * inv2YL2 - (dCb * dCb + dCr * dCr) * inv2C2;
+          if (expo > -14.0) {
+            const wy = spatialWeights1D[ix] * Math.exp(expo);
+            rowAccDY += dY * wy;
+            rowWSum += wy;
+          }
+        }
+        const rowY = rowWSum > 1e-8 ? cY + rowAccDY / rowWSum : cY;
+
+        // 4. Full 2D Bilateral Neighborhood with Centered-Moment (Y, Cb, Cr) Covariance
+        let wSum = 0.0;
+        let accDY = 0.0;
+        let accDCb = 0.0;
+        let accDCr = 0.0;
+        let accDYY = 0.0;
+        let accDYCb = 0.0;
+        let accDYCr = 0.0;
+
+        for (let iy = 0; iy < nOff; iy++) {
+          let ny = y + offsets[iy];
+          if (ny < 0) ny = -ny;
+          else if (ny >= height) ny = 2 * height - 2 - ny;
+          ny = Math.max(0, Math.min(height - 1, ny));
+          const rBase = ny * width;
+
+          for (let ix = 0; ix < nOff; ix++) {
+            let nx = x + offsets[ix];
+            if (nx < 0) nx = -nx;
+            else if (nx >= width) nx = 2 * width - 2 - nx;
+            nx = Math.max(0, Math.min(width - 1, nx));
+
+            const nIdx = rBase + nx;
+            const dY = Y[nIdx] - cY;
+            const dCb = Cb[nIdx] - cCb;
+            const dCr = Cr[nIdx] - cCr;
+            const expo = -(dY * dY) * inv2YL2 - (dCb * dCb + dCr * dCr) * inv2C2;
+            if (expo > -14.0) {
+              const w = spatialWeights2D[iy * nOff + ix] * Math.exp(expo);
+              wSum += w;
+              accDY += dY * w;
+              accDCb += dCb * w;
+              accDCr += dCr * w;
+              accDYY += dY * dY * w;
+              accDYCb += dY * dCb * w;
+              accDYCr += dY * dCr * w;
+            }
+          }
+        }
+
+        const meanDY = wSum > 1e-8 ? accDY / wSum : 0.0;
+        const meanDCb = wSum > 1e-8 ? accDCb / wSum : 0.0;
+        const meanDCr = wSum > 1e-8 ? accDCr / wSum : 0.0;
+        const muY = cY + meanDY;
+        const muCb = cCb + meanDCb;
+        const muCr = cCr + meanDCr;
+
+        // Coherence-gated 1D horizontal stripe cancellation in Y:
+        // On a 1D horizontal stripe, `cHsY ≈ rowY` while `|rowY - muY|` is large.
+        // On a round 2D cloud puff peak, `|cHsY - rowY|` is large so cloud peaks are never shaved off!
+        const vDiff = Math.abs(rowY - muY);
+        const hDiffPuff = Math.abs(cHsY - rowY);
+        const stripeCoherence = vDiff / (vDiff + hDiffPuff * 1.25 + 0.15);
+        const stripe1DY = (rowY - muY) * stripeCoherence;
+
+        const destripedY = cY - stripe1DY;
+        const clean2DY = muY + (destripedY - muY) * keepY;
+        const finY = clean2DY * (1.0 - edgeProtect) + cY * edgeProtect;
+
+        // Luminance-Guided Local Linear Chroma Regression (`Cb_hat = muCb + aCb * (finY - muY)`):
+        // - Where keepY == 0 (all flat/cel surfaces & open backgrounds), aCb == 0 => full 2D chroma bleed removal!
+        // - Where keepY > 0 (faint clouds, washes, textures), linear Y->Chroma slope prevents color bleed across clouds!
+        const varY = wSum > 1e-8 ? Math.max(0.0, accDYY / wSum - meanDY * meanDY) : 0.0;
+        const covYCb = wSum > 1e-8 ? accDYCb / wSum - meanDY * meanDCb : 0.0;
+        const covYCr = wSum > 1e-8 ? accDYCr / wSum - meanDY * meanDCr : 0.0;
+        const invDenom = keepY / (varY + profile.epsGuide);
+        const aCb = covYCb * invDenom;
+        const aCr = covYCr * invDenom;
+
+        const guidedCb = muCb + aCb * (finY - muY);
+        const guidedCr = muCr + aCr * (finY - muY);
+
+        // Optional broken-color 2D paint-dab selectivity (active in Oil Impasto / Photoreal micro-dabbing; 0 in Auto/Cel)
+        let chromaCleanW = 1.0 - edgeProtect;
+        if (profile.dabSelectivity > 0.005) {
           let vHoriz = 0.0;
           let wHoriz = 0.0;
           let vVert = 0.0;
@@ -576,7 +684,7 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
           for (let k = -12; k <= 12; k += 4) {
             if (k === 0) continue;
             const hx = Math.max(0, Math.min(width - 1, x + k));
-            const hIdx = y * width + hx;
+            const hIdx = rowOff + hx;
             const hdY = Y[hIdx] - cY;
             const hw = Math.exp(-(hdY * hdY) * 0.008);
             const hdCb = Cb[hIdx] - cCb;
@@ -597,62 +705,11 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
           const meanV = wVert > 0.2 ? vVert / wVert : 0.0;
           const anisoRatio = (meanV + 0.15) / (meanH * 1.35 + meanV + 0.25);
           const dirWeight = Math.min(1.0, Math.max(0.0, (anisoRatio - 0.32) / 0.33));
-          stripeGate = 1.0 - stripeSelectivity * (1.0 - dirWeight);
+          chromaCleanW *= 1.0 - profile.dabSelectivity * (1.0 - dirWeight);
         }
 
-        let accY = 0.0;
-        let wSumY = 0.0;
-        let accCb = 0.0;
-        let accCr = 0.0;
-        let wSumC = 0.0;
-
-        for (let iy = 0; iy < nOff; iy++) {
-          let ny = y + offsets[iy];
-          if (ny < 0) ny = -ny;
-          else if (ny >= height) ny = 2 * height - 2 - ny;
-          ny = Math.max(0, Math.min(height - 1, ny));
-          const rowBase = ny * width;
-
-          for (let ix = 0; ix < nOff; ix++) {
-            let nx = x + offsets[ix];
-            if (nx < 0) nx = -nx;
-            else if (nx >= width) nx = 2 * width - 2 - nx;
-            nx = Math.max(0, Math.min(width - 1, nx));
-
-            const nIdx = rowBase + nx;
-            const dY = Y[nIdx] - cY;
-            const dCb = Cb[nIdx] - cCb;
-            const dCr = Cr[nIdx] - cCr;
-            const dChroma2 = (dCb * dCb + dCr * dCr) * inv2C2;
-            const sw = spatialWeights[iy * nOff + ix];
-
-            const expY = -(dY * dY) * inv2YL2 - dChroma2;
-            if (expY > -14.0) {
-              const wy = sw * Math.exp(expY);
-              accY += Y[nIdx] * wy;
-              wSumY += wy;
-            }
-
-            const expC = -(dY * dY) * inv2CL2 - dChroma2;
-            if (expC > -14.0) {
-              const wc = sw * Math.exp(expC);
-              accCb += Cb[nIdx] * wc;
-              accCr += Cr[nIdx] * wc;
-              wSumC += wc;
-            }
-          }
-        }
-
-        const baseY = wSumY > 1e-8 ? accY / wSumY : cY;
-        const baseCb = wSumC > 1e-8 ? accCb / wSumC : cCb;
-        const baseCr = wSumC > 1e-8 ? accCr / wSumC : cCr;
-
-        const yKeep = Math.max(edgeProtect, lumaPreserve);
-        const cCleanWeight = (1.0 - edgeProtect) * stripeGate;
-
-        const finY = baseY * (1.0 - yKeep) + cY * yKeep;
-        const finCb = cCb + (baseCb - cCb) * cCleanWeight;
-        const finCr = cCr + (baseCr - cCr) * cCleanWeight;
+        const finCb = cCb + (guidedCb - cCb) * chromaCleanW;
+        const finCr = cCr + (guidedCr - cCr) * chromaCleanW;
 
         let cleanR = finY + 1.402 * (finCr - 128.0);
         let cleanG = finY - 0.344136 * (finCb - 128.0) - 0.714136 * (finCr - 128.0);
@@ -672,13 +729,18 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
         cleaned[o + 3] = alpha;
 
         if (buildMaps) {
-          const resY = sY[idx] - baseY;
-          const resCb = sCb[idx] - baseCb;
-          const resCr = sCr[idx] - baseCr;
+          // Guided residual inspection: on flat/cel areas (keepY == 0), equals classic `sY - muY`, `sCb - muCb`.
+          // On faint clouds/textures (keepY > 0), subtracts guided cloud color slope so real clouds don't false-glow!
+          const mapBaseY = muY + (sY[idx] - stripe1DY - muY) * keepY;
+          const mapBaseCb = muCb + aCb * (sY[idx] - muY);
+          const mapBaseCr = muCr + aCr * (sY[idx] - muY);
+          const resY = sY[idx] - mapBaseY;
+          const resCb = sCb[idx] - mapBaseCb;
+          const resCr = sCr[idx] - mapBaseCr;
 
-          const bstY = baseY + resY * lumaBoost;
-          const bstCb = baseCb + resCb * chromaBoost;
-          const bstCr = baseCr + resCr * chromaBoost;
+          const bstY = mapBaseY + resY * lumaBoost;
+          const bstCb = mapBaseCb + resCb * chromaBoost;
+          const bstCr = mapBaseCr + resCr * chromaBoost;
           naturalBoost[o] = bstY + 1.402 * (bstCr - 128.0);
           naturalBoost[o + 1] = bstY - 0.344136 * (bstCb - 128.0) - 0.714136 * (bstCr - 128.0);
           naturalBoost[o + 2] = bstY + 1.772 * (bstCb - 128.0);
@@ -692,24 +754,25 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
           isolatedMap[o + 2] = ctxY + 1.772 * (mapCb - 128.0);
           isolatedMap[o + 3] = alpha;
 
-          // Spatial Regime Diagnostic Map:
-          //  - Cyan (#00d4ff): Enclosed Cel-Shaded Subject (full cel cleanup)
-          //  - Amber (#ffb028): Lineless Background / Clouds / Texture-Protected Zone
-          //  - Crisp White: Protected Line-Art / High-Contrast Edge
+          // Structure-Guided Diagnostic Map (`⑥ 構造ガイド・保護マップ`):
+          //  - Cyan (#00d4ff): Flat / Cel-Strength Full Clean (1D stripes + 2D color bleed removed at 100%)
+          //  - Amber (#ffb028): 2D Structure & Guided Chroma Protected (Clouds, Paper Grain, Foliage, Impasto)
+          //  - Crisp White: Sharp Line-Art / High-Contrast Edge Protected
           const dimR = inRgba[o] * 0.38;
           const dimG = inRgba[o + 1] * 0.38;
           const dimB = inRgba[o + 2] * 0.38;
-          const bgW = (1.0 - cel) * (1.0 - edgeProtect);
-          const celW = cel * (1.0 - edgeProtect);
-          regimeMap[o] = Math.min(255, Math.round(dimR + 245 * bgW * 0.55 + 240 * edgeProtect * 0.75));
-          regimeMap[o + 1] = Math.min(255, Math.round(dimG + 195 * celW * 0.7 + 165 * bgW * 0.5 + 240 * edgeProtect * 0.75));
-          regimeMap[o + 2] = Math.min(255, Math.round(dimB + 255 * celW * 0.8 + 35 * bgW * 0.3 + 250 * edgeProtect * 0.75));
+          const structW = keepY * (1.0 - edgeProtect);
+          const flatW = (1.0 - keepY) * (1.0 - edgeProtect);
+          regimeMap[o] = Math.min(255, Math.round(dimR + 245 * structW * 0.55 + 240 * edgeProtect * 0.75));
+          regimeMap[o + 1] = Math.min(255, Math.round(dimG + 195 * flatW * 0.7 + 165 * structW * 0.5 + 240 * edgeProtect * 0.75));
+          regimeMap[o + 2] = Math.min(255, Math.round(dimB + 255 * flatW * 0.8 + 35 * structW * 0.3 + 250 * edgeProtect * 0.75));
           regimeMap[o + 3] = alpha;
         }
       }
     }
 
-    return { cleaned, naturalBoost, isolatedMap, regimeMap };
+    const celAreaPct = Number(((flatCleanPixels / Math.max(1, pixelCount)) * 100).toFixed(1));
+    return { cleaned, naturalBoost, isolatedMap, regimeMap, celAreaPct };
   };
 
   const first = runSinglePass(srcRgba, dither && totalPasses === 1, !cleanOnly);
@@ -718,7 +781,6 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
     cleanedRgba = runSinglePass(cleanedRgba, dither && p === totalPasses, false).cleaned;
   }
 
-  // Only flatten border-connected background if explicitly enabled AND not in pure photo/painterly/hybrid lineless bg
   if (flattenBg) {
     cleanedRgba = flattenConnectedBackground(cleanedRgba, width, height, bgTolerance);
   }
@@ -736,7 +798,7 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
     naturalBoostRgba: first.naturalBoost,
     isolatedMapRgba: first.isolatedMap,
     regimeMapRgba: first.regimeMap,
-    celAreaPct,
+    celAreaPct: first.celAreaPct,
     detailRetentionPct,
     beforeMetrics,
     afterMetrics,
