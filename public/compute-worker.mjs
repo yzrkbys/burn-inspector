@@ -9,7 +9,7 @@ import {
 
 const WORKGROUP_SIZE = 64;
 const DEFAULT_MAX_BINDING_BYTES = 128 * 1024 * 1024;
-const PARAMS_BYTE_SIZE = 80; // 20 * 4 bytes (16-byte aligned)
+const PARAMS_BYTE_SIZE = 96; // 24 * 4 bytes (16-byte aligned)
 
 let gpu = undefined; // undefined until first run, null when fallen back to CPU
 let queue = Promise.resolve();
@@ -57,18 +57,22 @@ struct Params {
   dither: u32,
   buildMaps: u32,
   lumaSigma: f32,
-  inv2YL2: f32,
+  inv2ChromaGuideY2: f32,
+  inv2LumaNoiseY2: f32,
   inv2C2: f32,
   inv2S2: f32,
   lumaBoost: f32,
   chromaBoost: f32,
   mesoFloor: f32,
   mesoCeil: f32,
+  vertCloudFloor: f32,
+  vertCloudCeil: f32,
   microFloor: f32,
   microCeil: f32,
   epsGuide: f32,
   dabSelectivity: f32,
   minDetailKeep: f32,
+  pad0: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -93,16 +97,17 @@ fn hSmoothMain(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
   let rowBase = y * params.width;
 
   let c0 = lumaFromPacked(srcPacked[idx]);
-  let edgeLimit = params.lumaSigma * 1.4;
-  var s = c0 * 2.0;
-  var wAcc = 2.0;
+  let edgeLimit = params.lumaSigma * 1.35;
+  let weights = array<f32, 9>(1.0, 1.3, 1.65, 2.0, 2.2, 2.0, 1.65, 1.3, 1.0);
+  var s = c0 * 2.2;
+  var wAcc = 2.2;
 
-  for (var dx = -2; dx <= 2; dx++) {
+  for (var dx = -4; dx <= 4; dx++) {
     if (dx != 0) {
       let nx = u32(clamp(x + dx, 0, w - 1));
       let nyVal = lumaFromPacked(srcPacked[rowBase + nx]);
       if (abs(nyVal - c0) < edgeLimit) {
-        let kw = select(1.0, 1.5, abs(dx) == 1);
+        let kw = weights[dx + 4];
         s += nyVal * kw;
         wAcc += kw;
       }
@@ -122,18 +127,22 @@ struct Params {
   dither: u32,
   buildMaps: u32,
   lumaSigma: f32,
-  inv2YL2: f32,
+  inv2ChromaGuideY2: f32,
+  inv2LumaNoiseY2: f32,
   inv2C2: f32,
   inv2S2: f32,
   lumaBoost: f32,
   chromaBoost: f32,
   mesoFloor: f32,
   mesoCeil: f32,
+  vertCloudFloor: f32,
+  vertCloudCeil: f32,
   microFloor: f32,
   microCeil: f32,
   epsGuide: f32,
   dabSelectivity: f32,
   minDetailKeep: f32,
+  pad0: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -223,7 +232,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) group
   let cCr = cYcc.z;
   let cHsY = hSmoothYBuf[idx];
 
-  // 1. Sharp Edge / Line-art protection (3x3 local dynamic range)
+  // 1. Sharp Edge / Line-art protection
   var yMin = 255.0;
   var yMax = 0.0;
   for (var dy = -1; dy <= 1; dy++) {
@@ -238,21 +247,86 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) group
   let localRange = yMax - yMin;
   let edgeProtect = clamp((localRange - 8.0) / 10.0, 0.0, 1.0);
 
-  // 2. Multi-scale Horizontal 2D Structure Detection (coprime probes along row y)
-  let mesoProbes = array<i32, 8>(-17, -11, -7, -4, 4, 7, 11, 17);
-  let inv2MesoAff = 1.0 / (2.0 * (params.lumaSigma * 0.85) * (params.lumaSigma * 0.85));
+  // 2a. Continuous-midpoint In-Phase RGB Horizontal Cloud Ramp Detector (+/-5..+/-32px)
+  let mesoProbes = array<i32, 8>(-32, -20, -11, -5, 5, 11, 20, 32);
   var mesoSum = 0.0;
   var mesoW = 0.0;
   for (var k = 0; k < 8; k++) {
-    let nx = u32(clamp(x + mesoProbes[k], 0, w - 1));
-    let d = abs(hSmoothYBuf[rowOff + nx] - cHsY);
-    let wAff = exp(-(d * d) * inv2MesoAff);
-    mesoSum += d * wAff;
-    mesoW += wAff;
+    let dx = mesoProbes[k];
+    let nx = u32(clamp(x + dx, 0, w - 1));
+    let mx = u32(clamp(x + (dx / 2), 0, w - 1));
+    let bIdx = rowOff + nx;
+    let hEnd = hSmoothYBuf[bIdx];
+    let hMid = hSmoothYBuf[rowOff + mx];
+    let maxHalf = max(abs(hMid - cHsY), abs(hEnd - hMid));
+    if (maxHalf < 4.5) {
+      let dY = hEnd - cHsY;
+      let bYcc = rgbToYCbCr(unpackRgb(srcPacked[bIdx]));
+      let dCb = bYcc.y - cCb;
+      let dCr = bYcc.z - cCr;
+      let dR = dY + 1.402 * dCr;
+      let dG = dY - 0.344136 * dCb - 0.714136 * dCr;
+      let inPhaseLuma = select(0.0, min(abs(dY), sqrt(max(0.0, dR * dG))), dR * dG > 0.0);
+      let wCont = exp(-(maxHalf * maxHalf) / 13.52);
+      mesoSum += inPhaseLuma * wCont;
+      mesoW += wCont;
+    }
   }
   let mesoMad = select(0.0, mesoSum / max(mesoW, 1e-5), mesoW > 0.25);
-  let mesoKeep = clamp((mesoMad - params.mesoFloor) / max(0.1, params.mesoCeil - params.mesoFloor), 0.0, 1.0);
+  let mesoKeep = clamp((mesoMad - params.mesoFloor) / max(0.08, params.mesoCeil - params.mesoFloor), 0.0, 1.0);
 
+  // 2b. Vertical Multi-Cycle Grating Detector + Non-Periodic Thin Horizontal Cloud Streak Detector
+  let gratingSteps = array<i32, 5>(4, 6, 9, 13, 17);
+  let bounceLim = params.lumaSigma * 1.6;
+  var gratingScore = 0.0;
+  for (var g = 0; g < 5; g++) {
+    let stepD = gratingSteps[g];
+    let yU1 = u32(clamp(y - stepD, 0, h - 1));
+    let yU2 = u32(clamp(y - stepD * 2, 0, h - 1));
+    let yD1 = u32(clamp(y + stepD, 0, h - 1));
+    let yD2 = u32(clamp(y + stepD * 2, 0, h - 1));
+    let hU1 = hSmoothYBuf[yU1 * params.width + u32(x)];
+    let hU2 = hSmoothYBuf[yU2 * params.width + u32(x)];
+    let hD1 = hSmoothYBuf[yD1 * params.width + u32(x)];
+    let hD2 = hSmoothYBuf[yD2 * params.width + u32(x)];
+    let dU1 = cHsY - hU1;
+    let dU2 = hU2 - hU1;
+    if (dU1 * dU2 > 0.0 && abs(dU1) < bounceLim && abs(dU2) < bounceLim) {
+      gratingScore = max(gratingScore, 0.55 * min(abs(dU1), abs(dU2)));
+    }
+    let dD1 = cHsY - hD1;
+    let dD2 = hD2 - hD1;
+    if (dD1 * dD2 > 0.0 && abs(dD1) < bounceLim && abs(dD2) < bounceLim) {
+      gratingScore = max(gratingScore, 0.55 * min(abs(dD1), abs(dD2)));
+    }
+  }
+
+  let hSpanOk =
+    abs(hSmoothYBuf[rowOff + u32(clamp(x - 16, 0, w - 1))] - cHsY) < 4.5 &&
+    abs(hSmoothYBuf[rowOff + u32(clamp(x + 16, 0, w - 1))] - cHsY) < 4.5;
+  let vertProbes = array<i32, 6>(-22, -15, -9, 9, 15, 22);
+  var vertSmoothSpan = 0.0;
+  if (hSpanOk) {
+    for (var k = 0; k < 6; k++) {
+      let dy = vertProbes[k];
+      let ny = u32(clamp(y + dy, 0, h - 1));
+      let my = u32(clamp(y + (dy / 2), 0, h - 1));
+      let hEnd = hSmoothYBuf[ny * params.width + u32(x)];
+      let hMid = hSmoothYBuf[my * params.width + u32(x)];
+      let maxHalf = max(abs(hMid - cHsY), abs(hEnd - hMid));
+      if (maxHalf < 4.5) {
+        let dNet = max(0.0, abs(hEnd - cHsY) - gratingScore * 2.1);
+        vertSmoothSpan = max(vertSmoothSpan, dNet);
+      }
+    }
+  }
+  let vertCloudKeep = clamp(
+    (vertSmoothSpan - params.vertCloudFloor) / max(0.08, params.vertCloudCeil - params.vertCloudFloor),
+    0.0,
+    1.0
+  );
+
+  // 2c. Micro-scale 2D Grain / Foliage / Pores
   let microCenters = array<i32, 5>(-5, -2, 0, 2, 5);
   let inv2MicroAff = 1.0 / (2.0 * (params.lumaSigma * 0.85) * (params.lumaSigma * 0.85));
   var microSum = 0.0;
@@ -269,35 +343,19 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) group
     microW += wAff;
   }
   let microMad = select(0.0, microSum / max(microW, 1e-5), microW > 0.25);
-  let microKeep = clamp((microMad - params.microFloor) / max(0.1, params.microCeil - params.microFloor), 0.0, 1.0);
+  let microKeep = clamp((microMad - params.microFloor) / max(0.08, params.microCeil - params.microFloor), 0.0, 1.0);
 
-  let keepY = max(params.minDetailKeep, max(mesoKeep, microKeep));
-  if (params.buildMaps == 1u && keepY < 0.5) {
+  let localCloudPresence = max(mesoKeep, vertCloudKeep);
+  let keepMicro = max(params.minDetailKeep, microKeep);
+  let totalKeep = max(localCloudPresence, keepMicro);
+  if (params.buildMaps == 1u && totalKeep < 0.5) {
     atomicAdd(&flatCounter[0], 1u);
   }
 
   let rad = params.radius;
   let st = max(1, params.stride);
 
-  // 3. 1D Horizontal Row Bilateral Estimator rowY (same row y)
-  var rowAccDY = 0.0;
-  var rowWSum = 0.0;
-  for (var dx = -rad; dx <= rad; dx += st) {
-    let nx = reflectCoord(x + dx, w);
-    let nYcc = rgbToYCbCr(unpackRgb(srcPacked[rowOff + nx]));
-    let dY = nYcc.x - cY;
-    let dCb = nYcc.y - cCb;
-    let dCr = nYcc.z - cCr;
-    let expo = -(dY * dY) * params.inv2YL2 - (dCb * dCb + dCr * dCr) * params.inv2C2;
-    if (expo > -14.0) {
-      let wy = exp(-f32(dx * dx) * params.inv2S2 + expo);
-      rowAccDY += dY * wy;
-      rowWSum += wy;
-    }
-  }
-  let rowY = select(cY, cY + rowAccDY / max(rowWSum, 1e-8), rowWSum > 1e-8);
-
-  // 4. Full 2D Bilateral Neighborhood with Centered-Moment (Y, Cb, Cr) Covariance (avoids f32 cancellation!)
+  // 3. Dual-Sigma 2D Bilateral Neighborhood with Centered-Moment Covariance
   var wSum = 0.0;
   var accDY = 0.0;
   var accDCb = 0.0;
@@ -305,26 +363,41 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) group
   var accDYY = 0.0;
   var accDYCb = 0.0;
   var accDYCr = 0.0;
+  var wSumTightY = 0.0;
+  var accTightDHsY = 0.0;
 
   for (var dy = -rad; dy <= rad; dy += st) {
     let ny = reflectCoord(y + dy, h);
     let rBase = ny * params.width;
     for (var dx = -rad; dx <= rad; dx += st) {
       let nx = reflectCoord(x + dx, w);
-      let nYcc = rgbToYCbCr(unpackRgb(srcPacked[rBase + nx]));
+      let nIdx = rBase + nx;
+      let nYcc = rgbToYCbCr(unpackRgb(srcPacked[nIdx]));
       let dY = nYcc.x - cY;
+      let dHsY = hSmoothYBuf[nIdx] - cHsY;
       let dCb = nYcc.y - cCb;
       let dCr = nYcc.z - cCr;
-      let expo = -(dY * dY) * params.inv2YL2 - (dCb * dCb + dCr * dCr) * params.inv2C2;
-      if (expo > -14.0) {
-        let w2d = exp(-f32(dx * dx + dy * dy) * params.inv2S2 + expo);
+      let dY2 = dY * dY;
+      let dChroma2 = (dCb * dCb + dCr * dCr) * params.inv2C2;
+      let sTerm = -f32(dx * dx + dy * dy) * params.inv2S2;
+
+      let expoC = -dY2 * params.inv2ChromaGuideY2 - dChroma2;
+      if (expoC > -14.0) {
+        let w2d = exp(sTerm + expoC);
         wSum += w2d;
         accDY += dY * w2d;
         accDCb += dCb * w2d;
         accDCr += dCr * w2d;
-        accDYY += dY * dY * w2d;
+        accDYY += dY2 * w2d;
         accDYCb += dY * dCb * w2d;
         accDYCr += dY * dCr * w2d;
+      }
+
+      let expoY = -(dHsY * dHsY) * params.inv2LumaNoiseY2 - dChroma2;
+      if (expoY > -14.0) {
+        let wy = exp(sTerm + expoY);
+        wSumTightY += wy;
+        accTightDHsY += dHsY * wy;
       }
     }
   }
@@ -337,24 +410,22 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) group
   let muY = cY + meanDY;
   let muCb = cCb + meanDCb;
   let muCr = cCr + meanDCr;
+  let lumaBaseY = select(cHsY, cHsY + accTightDHsY / max(wSumTightY, 1e-8), wSumTightY > 1e-8);
 
-  // Coherence-gated 1D stripe cancellation in Y
-  let vDiff = abs(rowY - muY);
-  let hDiffPuff = abs(cHsY - rowY);
-  let stripeCoherence = vDiff / (vDiff + hDiffPuff * 1.25 + 0.15);
-  let stripe1DY = (rowY - muY) * stripeCoherence;
+  let baseCleanY = muY + (lumaBaseY - muY) * localCloudPresence;
+  let cleanY = baseCleanY + (cY - baseCleanY) * keepMicro;
+  let finY = mix(cleanY, cY, edgeProtect);
 
-  let destripedY = cY - stripe1DY;
-  let clean2DY = muY + (destripedY - muY) * keepY;
-  let finY = mix(clean2DY, cY, edgeProtect);
-
-  // Luminance-Guided Local Linear Chroma Regression
   let varY = select(0.0, max(0.0, accDYY * invW - meanDY * meanDY), validW);
   let covYCb = select(0.0, accDYCb * invW - meanDY * meanDCb, validW);
   let covYCr = select(0.0, accDYCr * invW - meanDY * meanDCr, validW);
-  let invDenom = keepY / (varY + params.epsGuide);
-  let aCb = covYCb * invDenom;
-  let aCr = covYCr * invDenom;
+  let chromaToLumaRatio = (abs(covYCb) + abs(covYCr)) / (varY + 0.35);
+  let slopeCleanGate = clamp((1.15 - chromaToLumaRatio) / 0.50, 0.0, 1.0);
+  let guideGate = max(localCloudPresence, keepMicro * 0.35) * slopeCleanGate;
+
+  let invDenom = guideGate / (varY + params.epsGuide);
+  let aCb = clamp(covYCb * invDenom, -0.65, 0.65);
+  let aCr = clamp(covYCr * invDenom, -0.65, 0.65);
 
   let guidedCb = muCb + aCb * (finY - muY);
   let guidedCr = muCr + aCr * (finY - muY);
@@ -411,7 +482,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) group
 
   if (params.buildMaps == 1u) {
     let sYcc = sampleSmooth3x3(x, y, w, h);
-    let mapBaseY = muY + (sYcc.x - stripe1DY - muY) * keepY;
+    let mapBaseY = baseCleanY + (sYcc.x - baseCleanY) * keepMicro;
     let mapBaseCb = muCb + aCb * (sYcc.x - muY);
     let mapBaseCr = muCr + aCr * (sYcc.x - muY);
     let mapBase = vec3f(mapBaseY, mapBaseCb, mapBaseCr);
@@ -432,8 +503,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) group
     mapPacked[idx] = packRgba(yCbCrToRgb(isoYcc), alpha);
 
     let dimRgb = origRgb * 0.38;
-    let structW = keepY * (1.0 - edgeProtect);
-    let flatW = (1.0 - keepY) * (1.0 - edgeProtect);
+    let structW = totalKeep * (1.0 - edgeProtect);
+    let flatW = (1.0 - totalKeep) * (1.0 - edgeProtect);
     let regRgb = vec3f(
       dimRgb.x + 245.0 * structW * 0.55 + 240.0 * edgeProtect * 0.75,
       dimRgb.y + 195.0 * flatW * 0.70 + 165.0 * structW * 0.50 + 240.0 * edgeProtect * 0.75,
@@ -471,17 +542,21 @@ function fillParamsBuffer(buf, {
   u32[6] = buildMaps ? 1 : 0;
   f32[7] = lumaSigma;
   f32[8] = 1.0 / (2.0 * lumaSigma * lumaSigma);
-  f32[9] = 1.0 / (2.0 * chromaSigma * chromaSigma);
-  f32[10] = 1.0 / (2.0 * spatialSigma * spatialSigma);
-  f32[11] = lumaBoost;
-  f32[12] = chromaBoost;
-  f32[13] = profile.mesoFloor;
-  f32[14] = profile.mesoCeil;
-  f32[15] = profile.microFloor;
-  f32[16] = profile.microCeil;
-  f32[17] = profile.epsGuide;
-  f32[18] = profile.dabSelectivity;
-  f32[19] = profile.minDetailKeep;
+  f32[9] = 1.0 / (2.0 * profile.lumaNoiseSigma * profile.lumaNoiseSigma);
+  f32[10] = 1.0 / (2.0 * chromaSigma * chromaSigma);
+  f32[11] = 1.0 / (2.0 * spatialSigma * spatialSigma);
+  f32[12] = lumaBoost;
+  f32[13] = chromaBoost;
+  f32[14] = profile.mesoFloor;
+  f32[15] = profile.mesoCeil;
+  f32[16] = profile.vertCloudFloor;
+  f32[17] = profile.vertCloudCeil;
+  f32[18] = profile.microFloor;
+  f32[19] = profile.microCeil;
+  f32[20] = profile.epsGuide;
+  f32[21] = profile.dabSelectivity;
+  f32[22] = profile.minDetailKeep;
+  f32[23] = 0.0;
 }
 
 async function setUpGpu(pixelCount) {
@@ -701,6 +776,7 @@ async function setUpGpu(pixelCount) {
         stride = 4,
         lumaSigma = 5.5,
         chromaSigma = 5.5,
+        cloudSensitivity = 1.0,
         lumaBoost = 14.0,
         chromaBoost = 24.0,
         dither = true,
@@ -713,7 +789,7 @@ async function setUpGpu(pixelCount) {
       const count = width * height;
       const bSize = count * 4;
       const spatialSigma = radius * 0.7;
-      const profile = resolveStyleProfile(styleMode);
+      const profile = resolveStyleProfile(styleMode, lumaSigma, cloudSensitivity);
 
       const baseParamArgs = {
         width,
@@ -782,7 +858,6 @@ async function setUpGpu(pixelCount) {
       device.pushErrorScope('validation');
       const encoder = device.createCommandEncoder();
 
-      // Pass 1: 1D 5-tap horizontal pre-smooth -> Structure-Guided main filter
       {
         const prePass = encoder.beginComputePass();
         prePass.setPipeline(preSmoothPipeline);
@@ -804,7 +879,6 @@ async function setUpGpu(pixelCount) {
         encoder.copyBufferToBuffer(flatCountBuf, 0, stageFlatCount, 0, 4);
       }
 
-      // Iterative passes in VRAM (updating hSmoothYBuf on each pass)
       for (let p = 2; p <= totalPasses; p++) {
         encoder.copyBufferToBuffer(cleanBuf, 0, srcBuf, 0, bSize);
         const prePass = encoder.beginComputePass();

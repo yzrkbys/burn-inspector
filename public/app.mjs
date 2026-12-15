@@ -61,6 +61,8 @@ const els = {
   metricChroma: document.getElementById('metric-chroma'),
   metricDetail: document.getElementById('metric-detail'),
   styleModeSummary: document.getElementById('style-mode-summary'),
+  rngCloudSens: document.getElementById('rng-cloud-sens'),
+  outCloudSens: document.getElementById('out-cloud-sens'),
   rngRadius: document.getElementById('rng-radius'),
   outRadius: document.getElementById('out-radius'),
   rngChromaSigma: document.getElementById('rng-chroma-sigma'),
@@ -257,6 +259,9 @@ const STYLE_MODE_DESCRIPTIONS = {
 };
 
 function updateStyleSummaryText() {
+  if (els.rngCloudSens) {
+    els.rngCloudSens.disabled = state.styleMode === STYLE_MODES.ANIME_CEL;
+  }
   if (!els.styleModeSummary) return;
   if (state.styleMode === STYLE_MODES.HYBRID) {
     if (!state.origRgba) {
@@ -329,6 +334,7 @@ function getOptionsFromControls() {
     stride: 4,
     lumaSigma: Number(els.rngLumaSigma.value),
     chromaSigma: Number(els.rngChromaSigma.value),
+    cloudSensitivity: els.rngCloudSens ? Number(els.rngCloudSens.value) : 1.0,
     passes: Number(els.rngPasses.value),
     lumaBoost: Math.round(chromaBoost * 0.6),
     chromaBoost,
@@ -1192,6 +1198,13 @@ function syncLabels() {
   const g = Number(els.rngLevelsGain.value);
   const halfSpan = (128 / g).toFixed(1);
   els.outLevelsGain.textContent = `${g}x (±${halfSpan}階調)`;
+  if (els.outCloudSens && els.rngCloudSens) {
+    const cs = Number(els.rngCloudSens.value);
+    const tag = cs >= 1.35 ? ' (極薄雲重視)' : cs <= 0.75 ? ' (除去優先)' : Math.abs(cs - 1.0) < 0.05 ? ' (標準)' : '';
+    const txt = `${cs.toFixed(1)}x${tag}`;
+    els.outCloudSens.textContent = txt;
+    els.rngCloudSens.setAttribute('aria-valuetext', txt);
+  }
   els.outRadius.textContent = `${els.rngRadius.value} px`;
   els.outChromaSigma.textContent = Number(els.rngChromaSigma.value).toFixed(1);
   els.outPasses.textContent = `${els.rngPasses.value}回`;
@@ -1561,7 +1574,8 @@ els.rngLevelsGain.addEventListener('input', () => {
   renderActiveView();
 });
 
-[els.rngRadius, els.rngChromaSigma, els.rngPasses, els.rngLumaSigma, els.rngChromaBoost].forEach((el) => {
+[els.rngCloudSens, els.rngRadius, els.rngChromaSigma, els.rngPasses, els.rngLumaSigma, els.rngChromaBoost].forEach((el) => {
+  if (!el) return;
   el.addEventListener('input', () => {
     syncLabels();
     scheduleLiveCompute(45);

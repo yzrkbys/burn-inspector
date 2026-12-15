@@ -586,6 +586,8 @@ test('structure-guided hybrid mode cleans BOTH ink-enclosed and lineless open ce
   // 0 = faint lineless sky clouds, 1 = ink-enclosed cel, 2 = lineless open cel + shadow step, 3 = paper grain/foliage, 9 = ink line
   const zone = new Uint8Array(w * h);
   const Y = new Float32Array(w * h);
+  const Cb = new Float32Array(w * h);
+  const Cr = new Float32Array(w * h);
 
   for (let y = 0; y < h; y++) {
     const stripe = Math.sin((2 * Math.PI * y) / 13) * 2.8;
@@ -627,10 +629,12 @@ test('structure-guided hybrid mode cleans BOTH ink-enclosed and lineless open ce
       burned[o + 2] = Math.round(Math.max(0, Math.min(255, gt[o + 2] + bS * 0.35 + bL)));
       burned[o + 3] = 255;
       Y[idx] = 0.299 * burned[o] + 0.587 * burned[o + 1] + 0.114 * burned[o + 2];
+      Cb[idx] = -0.168736 * burned[o] - 0.331264 * burned[o + 1] + 0.5 * burned[o + 2] + 128.0;
+      Cr[idx] = 0.5 * burned[o] - 0.418688 * burned[o + 1] - 0.081312 * burned[o + 2] + 128.0;
     }
   }
 
-  const keepMap = computeStructureProtectionMap(Y, w, h, 5.5, STYLE_MODES.HYBRID);
+  const keepMap = computeStructureProtectionMap(Y, w, h, 5.5, STYLE_MODES.HYBRID, 1.0, Cb, Cr);
   let enclosedKeep = 0, enclosedN = 0, openCelKeep = 0, openCelN = 0, grainKeep = 0, grainN = 0;
   for (let i = 0; i < w * h; i++) {
     if (zone[i] === 1) { enclosedKeep += keepMap[i]; enclosedN++; }
@@ -708,4 +712,70 @@ test('watercolor and oil-impasto modes preserve paper grain and impasto relief w
   const retOil = computeDetailRetention(gt, oilOut.cleanedRgba, w, h);
   assert.ok(retCel < 50, `global cel wipes subtle impasto relief (${retCel}%)`);
   assert.ok(retOil > 96, `oil-impasto mode preserves >96% impasto relief (${retOil}%)`);
+});
+
+test('preserves >92% of whisper-thin horizontally elongated video clouds (+2.5 LSB cirrus & gradual veils) while cleaning cel 2D bleed', () => {
+  const w = 240;
+  const h = 160;
+  const gt = new Uint8ClampedArray(w * h * 4);
+  const burned = new Uint8ClampedArray(w * h * 4);
+  const zone = new Uint8Array(w * h); // 1 = thin horizontal cirrus, 2 = gradual cloud veil, 4 = open cel + 2D bleed
+
+  for (let y = 0; y < h; y++) {
+    const stripe = Math.sin((2 * Math.PI * y) / 14) * 2.5;
+    const lumaRipple = Math.sin((2 * Math.PI * y) / 14) * 0.65;
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const o = idx * 4;
+      const blotch = Math.sin(x * 0.21 + 0.5) * Math.cos(y * 0.23 - 0.4) * 2.8;
+
+      if (y >= 112) {
+        const base = x > 120 ? [239, 191, 169] : [236, 231, 237];
+        gt.set([base[0], base[1], base[2], 255], o);
+        zone[idx] = 4;
+      } else {
+        const skyR = 118 + y * 0.12;
+        const skyG = 166 + y * 0.1;
+        const skyB = 218 - y * 0.04;
+        const c1 = Math.exp(-((x - 120) ** 2) / (2 * 70 ** 2)) * Math.exp(-((y - 34) ** 2) / (2 * 6.5 ** 2)) * 3.1;
+        const c2 = Math.exp(-((x - 55) ** 2) / (2 * 45 ** 2)) * Math.exp(-((y - 78) ** 2) / (2 * 18 ** 2)) * 4.2;
+        const lift = c1 + c2;
+        gt.set([Math.round(skyR + lift * 1.18), Math.round(skyG + lift * 1.02), Math.round(skyB + lift * 0.48), 255], o);
+        if (c1 > 0.9) zone[idx] = 1;
+        else if (c2 > 0.9 && c2 < 3.4) zone[idx] = 2;
+      }
+
+      const bC = stripe + (zone[idx] === 4 ? blotch : blotch * 0.5);
+      burned[o] = Math.round(Math.max(0, Math.min(255, gt[o] + bC + lumaRipple)));
+      burned[o + 1] = Math.round(Math.max(0, Math.min(255, gt[o + 1] - bC * 0.85 + lumaRipple)));
+      burned[o + 2] = Math.round(Math.max(0, Math.min(255, gt[o + 2] + bC * 0.35 + lumaRipple)));
+      burned[o + 3] = 255;
+    }
+  }
+
+  const celOut = runBilateralCpu(burned, w, h, { radius: 32, stride: 4, dither: false, styleMode: STYLE_MODES.ANIME_CEL });
+  const hybOut = runBilateralCpu(burned, w, h, { radius: 32, stride: 4, dither: false, styleMode: STYLE_MODES.HYBRID, cloudSensitivity: 1.0 });
+
+  const cloudSurvival = (arr, z) => {
+    let gtLift = 0, outLift = 0;
+    for (let y = 0; y < 112; y++) {
+      const skyY = 0.299 * (118 + y * 0.12) + 0.587 * (166 + y * 0.1) + 0.114 * (218 - y * 0.04);
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        if (zone[idx] !== z) continue;
+        const o = idx * 4;
+        gtLift += Math.max(0, 0.299 * gt[o] + 0.587 * gt[o + 1] + 0.114 * gt[o + 2] - skyY);
+        outLift += Math.max(0, 0.299 * arr[o] + 0.587 * arr[o + 1] + 0.114 * arr[o + 2] - skyY);
+      }
+    }
+    return (outLift / gtLift) * 100;
+  };
+
+  const celCirrusSurv = cloudSurvival(celOut.cleanedRgba, 1);
+  const hybCirrusSurv = cloudSurvival(hybOut.cleanedRgba, 1);
+  const hybVeilSurv = cloudSurvival(hybOut.cleanedRgba, 2);
+
+  assert.ok(celCirrusSurv < 68, `expected global cel to shave thin cirrus (<68%), got ${celCirrusSurv.toFixed(1)}%`);
+  assert.ok(hybCirrusSurv > 92, `expected hybrid to preserve >92% of thin cirrus, got ${hybCirrusSurv.toFixed(1)}%`);
+  assert.ok(hybVeilSurv > 95, `expected hybrid to preserve >95% of gradual cloud veil, got ${hybVeilSurv.toFixed(1)}%`);
 });
