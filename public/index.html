@@ -59,7 +59,7 @@
           </label>
           <label class="mode-pill">
             <input type="radio" name="view-mode" value="regime">
-            <span>⑥ 構造ガイド・保護マップ</span>
+            <span>⑥ 3分類数理マップ</span>
           </label>
           <label class="mode-pill" id="pill-molmo-mask" hidden>
             <input type="radio" name="view-mode" value="molmo-mask">
@@ -180,14 +180,14 @@
 
       <section class="panel-card">
         <h2>2. 横縞・色滲みクレンジング</h2>
-        <p class="panel-desc">輝度ガイド色差回帰と2D水平構造分離により、主線の有無を問わず平坦・セル面の色滲みと横縞を強力除去しつつ、淡い雲・紙目・筆致を保護します。</p>
+        <p class="panel-desc">多重解像度ウェーブレット・ベイズ推定（MAD自動ノイズ推定）＋カラーライン射影＋大津二値判定により、①境界二値整形・②滲み／横縞消去・③背景ディテール保持を汎用数理モデルで自動分解します。</p>
 
         <fieldset class="style-mode-fieldset">
           <legend>画風・領域適応モード</legend>
           <div class="style-mode-grid">
             <label class="style-chip">
               <input type="radio" name="style-mode" value="hybrid" class="visually-hidden" checked>
-              <span>自動・構造ガイド汎用</span>
+              <span>自動・汎用3分解</span>
             </label>
             <label class="style-chip">
               <input type="radio" name="style-mode" value="anime-cel" class="visually-hidden">
@@ -207,7 +207,7 @@
             </label>
           </div>
           <p class="style-mode-summary" id="style-mode-summary" role="status">
-            平坦・セル面（主線の有無不問）の1D横縞＋2D色滲みを全力除去しつつ、雲・紙目・微細構造を輝度ガイドで自動保護します
+            画素・周波数ごとに ①二値化・境界整形 ／ ②色滲み・周期横縞の消去 ／ ③背景ディテール保持 をベイズ事後確率で自動判定します
           </p>
         </fieldset>
 
@@ -228,7 +228,7 @@
 
         <div class="field-row" id="row-cloud-sens">
           <div class="field-label">
-            <label for="rng-cloud-sens">淡い雲・微細構造の保護感度</label>
+            <label for="rng-cloud-sens">ディテール保持バイアス（ベイズ事前感度）</label>
             <output id="out-cloud-sens" for="rng-cloud-sens">1.0x (標準)</output>
           </div>
           <input type="range" id="rng-cloud-sens" min="0.4" max="2.2" step="0.1" value="1.0">

@@ -11,6 +11,7 @@ import {
   computeBurnMetrics,
   computeDetailRetention,
   computeStructureProtectionMap,
+  estimateDonohoNoiseSigma,
   runBilateralCpu,
   STYLE_MODES,
 } from '../public/compute-core.mjs';
@@ -778,4 +779,85 @@ test('preserves >92% of whisper-thin horizontally elongated video clouds (+2.5 L
   assert.ok(celCirrusSurv < 68, `expected global cel to shave thin cirrus (<68%), got ${celCirrusSurv.toFixed(1)}%`);
   assert.ok(hybCirrusSurv > 92, `expected hybrid to preserve >92% of thin cirrus, got ${hybCirrusSurv.toFixed(1)}%`);
   assert.ok(hybVeilSurv > 95, `expected hybrid to preserve >95% of gradual cloud veil, got ${hybVeilSurv.toFixed(1)}%`);
+});
+
+test('3-way mathematical decomposition projects bimodal line-art chromatic edge halos onto 2-tone color line and reports accurate 3-class regimeStats', () => {
+  const w = 128;
+  const h = 96;
+  const gt = new Uint8ClampedArray(w * h * 4);
+  const haloed = new Uint8ClampedArray(w * h * 4);
+  const haloMask = new Uint8Array(w * h);
+
+  // Diagonal anti-aliased dark ink line separating cream skin [240, 194, 172] and pale blouse [234, 232, 238],
+  // corrupted along the boundary by off-line green/magenta VAE chromatic edge halo (+14 Cr / -12 Cb)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const o = idx * 4;
+      const dist = (x - (44 + y * 0.42)) / 1.15;
+      // Smooth anti-aliased ink line centered at dist = 0
+      const inkT = Math.min(1.0, Math.max(0.0, Math.abs(dist) / 1.5));
+      const bgRgb = dist < 0 ? [240, 194, 172] : [234, 232, 238];
+      const inkRgb = [26, 22, 30];
+      const r = Math.round(inkRgb[0] + (bgRgb[0] - inkRgb[0]) * inkT);
+      const g = Math.round(inkRgb[1] + (bgRgb[1] - inkRgb[1]) * inkT);
+      const b = Math.round(inkRgb[2] + (bgRgb[2] - inkRgb[2]) * inkT);
+      gt.set([r, g, b, 255], o);
+
+      // Add off-line magenta/green VAE chromatic halo right on the transition skirt (0.35 < |dist| < 2.2)
+      const isSkirt = Math.abs(dist) > 0.35 && Math.abs(dist) < 2.2;
+      const haloSign = dist < 0 ? 1 : -1;
+      const hR = isSkirt ? 11 * haloSign : 0;
+      const hG = isSkirt ? -10 * haloSign : 0;
+      const hB = isSkirt ? 6 * haloSign : 0;
+      if (isSkirt) haloMask[idx] = 1;
+
+      haloed[o] = Math.max(0, Math.min(255, r + hR));
+      haloed[o + 1] = Math.max(0, Math.min(255, g + hG));
+      haloed[o + 2] = Math.max(0, Math.min(255, b + hB));
+      haloed[o + 3] = 255;
+    }
+  }
+
+  // Donoho 2D diagonal MAD noise estimator ignores smooth ramps/edges and stays near quantization floor
+  const sigmaClean = estimateDonohoNoiseSigma(haloed, w, h);
+  assert.ok(sigmaClean >= 0.28 && sigmaClean <= 0.45, `expected low MAD noise floor, got ${sigmaClean}`);
+
+  const res = runBilateralCpu(haloed, w, h, {
+    radius: 24,
+    dither: false,
+    styleMode: STYLE_MODES.HYBRID,
+  });
+
+  // 1) Chromatic off-line halo RMSE along bimodal boundary skirt must drop by >55%
+  const skirtChromaRmse = (arr) => {
+    let sum = 0;
+    let cnt = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (!haloMask[i]) continue;
+      const o = i * 4;
+      const cbA = -0.168736 * arr[o] - 0.331264 * arr[o + 1] + 0.5 * arr[o + 2];
+      const crA = 0.5 * arr[o] - 0.418688 * arr[o + 1] - 0.081312 * arr[o + 2];
+      const cbG = -0.168736 * gt[o] - 0.331264 * gt[o + 1] + 0.5 * gt[o + 2];
+      const crG = 0.5 * gt[o] - 0.418688 * gt[o + 1] - 0.081312 * gt[o + 2];
+      sum += (cbA - cbG) ** 2 + (crA - crG) ** 2;
+      cnt++;
+    }
+    return Math.sqrt(sum / Math.max(1, cnt));
+  };
+
+  const beforeHalo = skirtChromaRmse(haloed);
+  const afterHalo = skirtChromaRmse(res.cleanedRgba);
+  assert.ok(
+    afterHalo < beforeHalo * 0.45,
+    `expected Otsu bimodal color-line projection to cut line-edge chroma halo by >55%: ${beforeHalo.toFixed(2)} -> ${afterHalo.toFixed(2)}`
+  );
+
+  // 2) regimeStats & 3-class regimeMapRgba must be populated and sum to ~100%
+  assert.ok(res.regimeStats, 'regimeStats returned');
+  assert.ok(res.regimeStats.stepPct > 1.5, `expected bimodal line stepPct > 1.5%, got ${res.regimeStats.stepPct}%`);
+  assert.ok(res.regimeStats.cleanPct > 70, `expected flat cel cleanPct > 70%, got ${res.regimeStats.cleanPct}%`);
+  const pctSum = res.regimeStats.stepPct + res.regimeStats.cleanPct + res.regimeStats.detailPct;
+  assert.ok(Math.abs(pctSum - 100) <= 0.2, `expected 3-regime percentages to sum to 100%, got ${pctSum}`);
+  assert.equal(res.regimeMapRgba.length, w * h * 4);
 });
