@@ -4,11 +4,11 @@
  * Decomposes every pixel & dyadic spatial frequency subband `I = u_step + d_detail + n_bleed` using
  * three pure statistical & geometric invariants (zero object/cloud-specific ad-hoc rules):
  *
- *  1. [Bimodal Step / Binarization Regime (二値化・境界カラーライン整形)]
- *     - Otsu's local 2-class variance ratio `eta = sigma_between^2 / sigma_total^2` in [0, 1].
- *     - Projects bimodal boundary pixels onto the 1D color segment `[c_low, c_high]` (erasing off-line
- *       magenta/green VAE edge halos right along line art) and applies halo-gated smoothstep shock
- *       sharpening (`3t^2 - 2t^3`) to restore crisp 2-tone transitions.
+ *  1. [Bimodal Step / Boundary Color-Line Regime (境界カラーライン射影・主線サブピクセル輝度保持)]
+ *     - Continuous soft-partition Otsu 2-class variance ratio `eta = sigma_between^2 / sigma_total^2`.
+ *     - Locks edge luminance `Y` strictly to original subpixel anti-aliased `Y0` (eliminating temporal
+ *       line-art thickness/position shimmer across 4:2:0 video frames) while projecting boundary chroma
+ *       `(Cb, Cr)` onto the 1D 2-tone color segment `[c_low, c_high]` to erase off-line VAE edge halos.
  *
  *  2. [Bleed & Periodic Stripe Erasure Regime (滲み・生成焼け消去)]
  *     - Cross-Guided Edge-Avoiding Dyadic B3-Spline À Trous Wavelet Pyramid (`step = 1, 2, 4, 8, 16, 32`).
@@ -1043,68 +1043,89 @@ export function runBilateralCpu(srcRgba, width, height, options = {}) {
           }
         }
         const localRange = max3 - min3;
+        const rangeGate = Math.min(1.0, Math.max(0.0, (localRange - 10.0) / 8.0));
+        const chromaProjStrength = Math.min(0.92, Math.max(0.0, prior.edgeSnap * 1.85));
         let bimodalWeight = 0.0;
+        let mLoY = 0.0, mLoCb = 128.0, mLoCr = 128.0;
+        let mHiY = 255.0, mHiCb = 128.0, mHiCr = 128.0;
+        let diffHiLo = 0.0;
 
-        if (localRange > 14.0 && prior.edgeSnap > 0.01) {
+        if (rangeGate > 0.001 && chromaProjStrength > 0.01) {
           const xm2 = Math.max(0, x - 2);
           const xp2 = Math.min(width - 1, x + 2);
           const midThr = 0.5 * (min3 + max3);
-          let nLo = 0, yLo = 0.0, cbLo = 0.0, crLo = 0.0;
-          let nHi = 0, yHi = 0.0, cbHi = 0.0, crHi = 0.0;
-          let ySum = 0.0, ySum2 = 0.0, cnt = 0;
+          const invSpan = 1.0 / Math.max(4.0, 0.36 * localRange);
+          let nLo = 0.0, yLo = 0.0, cbLo = 0.0, crLo = 0.0;
+          let nHi = 0.0, yHi = 0.0, cbHi = 0.0, crHi = 0.0;
+          let ySum = 0.0, ySum2 = 0.0, cnt = 0.0;
 
           for (let yy = ym2; yy <= yp2; yy++) {
             const rO = yy * width;
             for (let xx = xm2; xx <= xp2; xx++) {
               const p = rO + xx;
               const py = reconY[p];
+              const pcb = reconCb[p];
+              const pcr = reconCr[p];
               ySum += py;
               ySum2 += py * py;
-              cnt++;
-              if (py <= midThr) {
-                nLo++; yLo += py; cbLo += reconCb[p]; crLo += reconCr[p];
-              } else {
-                nHi++; yHi += py; cbHi += reconCb[p]; crHi += reconCr[p];
-              }
+              cnt += 1.0;
+
+              const wHi = Math.min(1.0, Math.max(0.0, 0.5 + (py - midThr) * invSpan));
+              const wLo = 1.0 - wHi;
+              nLo += wLo;
+              yLo += py * wLo;
+              cbLo += pcb * wLo;
+              crLo += pcr * wLo;
+              nHi += wHi;
+              yHi += py * wHi;
+              cbHi += pcb * wHi;
+              crHi += pcr * wHi;
             }
           }
 
-          if (nLo >= 3 && nHi >= 3) {
-            const mLoY = yLo / nLo, mLoCb = cbLo / nLo, mLoCr = crLo / nLo;
-            const mHiY = yHi / nHi, mHiCb = cbHi / nHi, mHiCr = crHi / nHi;
-            const totVar = Math.max(1e-4, ySum2 / cnt - (ySum / cnt) ** 2);
-            const betweenVar = (nLo / cnt) * (nHi / cnt) * (mHiY - mLoY) ** 2;
+          const countGate = Math.min(1.0, Math.max(0.0, (Math.min(nLo, nHi) - 1.5) / 2.5));
+          if (countGate > 0.001) {
+            mLoY = yLo / Math.max(1e-4, nLo);
+            mLoCb = cbLo / Math.max(1e-4, nLo);
+            mLoCr = crLo / Math.max(1e-4, nLo);
+            mHiY = yHi / Math.max(1e-4, nHi);
+            mHiCb = cbHi / Math.max(1e-4, nHi);
+            mHiCr = crHi / Math.max(1e-4, nHi);
+            diffHiLo = mHiY - mLoY;
+
+            const meanY = ySum / cnt;
+            const totVar = Math.max(1e-4, ySum2 / cnt - meanY * meanY);
+            const betweenVar = (nLo / cnt) * (nHi / cnt) * diffHiLo * diffHiLo;
             const otsuEta = betweenVar / totVar;
 
-            bimodalWeight = Math.min(1.0, Math.max(0.0, (otsuEta - 0.65) / 0.20));
-            if (bimodalWeight > 0.01 && mHiY - mLoY > 12.0) {
-              const t = Math.min(1.0, Math.max(0.0, (fY - mLoY) / (mHiY - mLoY)));
-              const lineCb = mLoCb + t * (mHiCb - mLoCb);
-              const lineCr = mLoCr + t * (mHiCr - mLoCr);
-              const offLineHalo = Math.hypot(Cb0[idx] - lineCb, Cr0[idx] - lineCr);
-              const haloSnap = Math.min(1.0, Math.max(0.0, (offLineHalo - 1.2) / 3.0)) * prior.edgeSnap;
-
-              const tSharp = t * t * (3.0 - 2.0 * t);
-              const tFin = t + (tSharp - t) * haloSnap * bimodalWeight;
-              fY = fY + (mLoY + tFin * (mHiY - mLoY) - fY) * bimodalWeight * haloSnap;
-
-              const cleanLineCb = mLoCb + tFin * (mHiCb - mLoCb);
-              const cleanLineCr = mLoCr + tFin * (mHiCr - mLoCr);
-              fCb = fCb + (cleanLineCb - fCb) * bimodalWeight * 0.90;
-              fCr = fCr + (cleanLineCr - fCr) * bimodalWeight * 0.90;
-            } else {
-              bimodalWeight = 0.0;
-            }
+            const otsuGate = Math.min(1.0, Math.max(0.0, (otsuEta - 0.55) / 0.22));
+            const sepGate = Math.min(1.0, Math.max(0.0, (diffHiLo - 10.0) / 6.0));
+            bimodalWeight = rangeGate * countGate * otsuGate * sepGate;
           }
         }
 
-        const edgeFlag = Math.max(bimodalWeight, Math.min(1.0, Math.max(0.0, (localRange - 16.0) / 14.0)));
+        // Lock subpixel anti-aliased luminance strictly to original Y0 on edges to eliminate temporal video shimmer
+        const edgeFlag = Math.max(bimodalWeight, Math.min(1.0, Math.max(0.0, (localRange - 14.0) / 12.0)));
+        const edgeLumaLock = Math.max(bimodalWeight, Math.min(1.0, Math.max(0.0, (localRange - 9.0) / 11.0)));
+        fY = fY + (Y0[idx] - fY) * edgeLumaLock;
+
+        // Project ONLY chroma (Cb, Cr) continuously onto the 2-tone Color Line [mLo, mHi]
+        if (bimodalWeight > 0.001 && diffHiLo > 1e-3) {
+          const t = Math.min(1.0, Math.max(0.0, (fY - mLoY) / diffHiLo));
+          const cleanLineCb = mLoCb + t * (mHiCb - mLoCb);
+          const cleanLineCr = mLoCr + t * (mHiCr - mLoCr);
+          const projW = bimodalWeight * chromaProjStrength;
+          fCb = fCb + (cleanLineCb - fCb) * projW;
+          fCr = fCr + (cleanLineCr - fCr) * projW;
+        }
+
         let cleanR = fY + 1.402 * (fCr - 128.0);
         let cleanG = fY - 0.344136 * (fCb - 128.0) - 0.714136 * (fCr - 128.0);
         let cleanB = fY + 1.772 * (fCb - 128.0);
 
-        if (applyDither && edgeFlag < 0.45) {
-          const d = (hash01(x, y, 0) - hash01(x, y, 1)) * 0.45;
+        const ditherScale = 1.0 - edgeLumaLock;
+        if (applyDither && ditherScale > 0.01) {
+          const d = (hash01(x, y, 0) - hash01(x, y, 1)) * 0.45 * ditherScale;
           cleanR += d;
           cleanG += d;
           cleanB += d;

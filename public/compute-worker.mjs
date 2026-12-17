@@ -638,17 +638,23 @@ fn finalBimodalMain(@builtin(global_invocation_id) id: vec3u, @builtin(num_workg
     }
   }
   let localRange = max3 - min3;
+  let rangeGate = clamp((localRange - 10.0) / 8.0, 0.0, 1.0);
+  let chromaProjStrength = clamp(params.edgeSnap * 1.85, 0.0, 0.92);
   var bimodalWeight = 0.0;
+  var mLo = vec3f(0.0, 128.0, 128.0);
+  var mHi = vec3f(255.0, 128.0, 128.0);
+  var diffHiLo = 0.0;
 
-  if (localRange > 14.0 && params.edgeSnap > 0.01) {
+  if (rangeGate > 0.001 && chromaProjStrength > 0.01) {
     let ym2 = max(0, y - 2);
     let yp2 = min(h - 1, y + 2);
     let xm2 = max(0, x - 2);
     let xp2 = min(w - 1, x + 2);
     let midThr = 0.5 * (min3 + max3);
+    let invSpan = 1.0 / max(4.0, 0.36 * localRange);
 
-    var nLo = 0u;
-    var nHi = 0u;
+    var nLo = 0.0;
+    var nHi = 0.0;
     var loAcc = vec3f(0.0);
     var hiAcc = vec3f(0.0);
     var ySum = 0.0;
@@ -663,56 +669,53 @@ fn finalBimodalMain(@builtin(global_invocation_id) id: vec3u, @builtin(num_workg
         ySum += py;
         ySum2 += py * py;
         cnt += 1.0;
-        if (py <= midThr) {
-          nLo += 1u;
-          loAcc += pVal;
-        } else {
-          nHi += 1u;
-          hiAcc += pVal;
-        }
+
+        let wHi = clamp(0.5 + (py - midThr) * invSpan, 0.0, 1.0);
+        let wLo = 1.0 - wHi;
+        nLo += wLo;
+        loAcc += pVal * wLo;
+        nHi += wHi;
+        hiAcc += pVal * wHi;
       }
     }
 
-    if (nLo >= 3u && nHi >= 3u) {
-      let fLo = f32(nLo);
-      let fHi = f32(nHi);
-      let mLo = loAcc / fLo;
-      let mHi = hiAcc / fHi;
+    let countGate = clamp((min(nLo, nHi) - 1.5) / 2.5, 0.0, 1.0);
+    if (countGate > 0.001) {
+      mLo = loAcc / max(1e-4, nLo);
+      mHi = hiAcc / max(1e-4, nHi);
+      diffHiLo = mHi.x - mLo.x;
+
       let meanY = ySum / cnt;
       let totVar = max(1e-4, ySum2 / cnt - meanY * meanY);
-      let diffHiLo = mHi.x - mLo.x;
-      let betweenVar = (fLo / cnt) * (fHi / cnt) * diffHiLo * diffHiLo;
+      let betweenVar = (nLo / cnt) * (nHi / cnt) * diffHiLo * diffHiLo;
       let otsuEta = betweenVar / totVar;
 
-      bimodalWeight = clamp((otsuEta - 0.65) / 0.20, 0.0, 1.0);
-      if (bimodalWeight > 0.01 && diffHiLo > 12.0) {
-        let t = clamp((fY - mLo.x) / diffHiLo, 0.0, 1.0);
-        let lineCb = mLo.y + t * (mHi.y - mLo.y);
-        let lineCr = mLo.z + t * (mHi.z - mLo.z);
-        let offLineHalo = length(vec2f(origYcc.y - lineCb, origYcc.z - lineCr));
-        let haloSnap = clamp((offLineHalo - 1.2) / 3.0, 0.0, 1.0) * params.edgeSnap;
-
-        let tSharp = t * t * (3.0 - 2.0 * t);
-        let tFin = t + (tSharp - t) * haloSnap * bimodalWeight;
-        fY = fY + (mLo.x + tFin * diffHiLo - fY) * bimodalWeight * haloSnap;
-
-        let cleanLineCb = mLo.y + tFin * (mHi.y - mLo.y);
-        let cleanLineCr = mLo.z + tFin * (mHi.z - mLo.z);
-        fCb = fCb + (cleanLineCb - fCb) * bimodalWeight * 0.90;
-        fCr = fCr + (cleanLineCr - fCr) * bimodalWeight * 0.90;
-      } else {
-        bimodalWeight = 0.0;
-      }
+      let otsuGate = clamp((otsuEta - 0.55) / 0.22, 0.0, 1.0);
+      let sepGate = clamp((diffHiLo - 10.0) / 6.0, 0.0, 1.0);
+      bimodalWeight = rangeGate * countGate * otsuGate * sepGate;
     }
   }
 
-  let edgeFlag = max(bimodalWeight, clamp((localRange - 16.0) / 14.0, 0.0, 1.0));
+  let edgeFlag = max(bimodalWeight, clamp((localRange - 14.0) / 12.0, 0.0, 1.0));
+  let edgeLumaLock = max(bimodalWeight, clamp((localRange - 9.0) / 11.0, 0.0, 1.0));
+  fY = fY + (origYcc.x - fY) * edgeLumaLock;
+
+  if (bimodalWeight > 0.001 && diffHiLo > 1e-3) {
+    let t = clamp((fY - mLo.x) / diffHiLo, 0.0, 1.0);
+    let cleanLineCb = mLo.y + t * (mHi.y - mLo.y);
+    let cleanLineCr = mLo.z + t * (mHi.z - mLo.z);
+    let projW = bimodalWeight * chromaProjStrength;
+    fCb = fCb + (cleanLineCb - fCb) * projW;
+    fCr = fCr + (cleanLineCr - fCr) * projW;
+  }
+
   var cleanRgb = yCbCrToRgb(vec3f(fY, fCb, fCr));
 
-  if (params.dither == 1u && edgeFlag < 0.45) {
+  let ditherScale = 1.0 - edgeLumaLock;
+  if (params.dither == 1u && ditherScale > 0.01) {
     let ux = u32(x);
     let uy = u32(y);
-    let d = (hash01(ux, uy, 0u) - hash01(ux, uy, 1u)) * 0.45;
+    let d = (hash01(ux, uy, 0u) - hash01(ux, uy, 1u)) * 0.45 * ditherScale;
     cleanRgb += vec3f(d);
   }
   cleanPacked[idx] = packRgba(cleanRgb, alpha);

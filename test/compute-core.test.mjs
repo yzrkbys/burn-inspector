@@ -861,3 +861,83 @@ test('3-way mathematical decomposition projects bimodal line-art chromatic edge 
   assert.ok(Math.abs(pctSum - 100) <= 0.2, `expected 3-regime percentages to sum to 100%, got ${pctSum}`);
   assert.equal(res.regimeMapRgba.length, w * h * 4);
 });
+
+test('C0-continuous soft-Otsu chroma projection & edge luma lock eliminate temporal line-art wobble across 4:2:0 video frames', () => {
+  const w = 64;
+  const h = 64;
+
+  const make420VideoFrame = (codecSeed) => {
+    const yPlane = new Float32Array(w * h);
+    const cbFull = new Float32Array(w * h);
+    const crFull = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        const dist = Math.abs(x - (24.2 + y * 0.31));
+        const t = Math.min(1.0, dist / 1.45);
+        const r = 25 + (238 - 25) * t;
+        const g = 22 + (175 - 22) * t;
+        const b = 28 + (145 - 28) * t;
+        yPlane[idx] = 0.299 * r + 0.587 * g + 0.114 * b + Math.sin(x * 1.3 + y * 0.9 + codecSeed) * 0.8;
+        cbFull[idx] = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0;
+        crFull[idx] = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0;
+      }
+    }
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 2) {
+        const cb =
+          0.25 * (cbFull[y * w + x] + cbFull[y * w + x + 1] + cbFull[(y + 1) * w + x] + cbFull[(y + 1) * w + x + 1]) +
+          Math.cos(x + y + codecSeed) * 1.6;
+        const cr =
+          0.25 * (crFull[y * w + x] + crFull[y * w + x + 1] + crFull[(y + 1) * w + x] + crFull[(y + 1) * w + x + 1]) +
+          Math.sin(x - y + codecSeed) * 1.6;
+        for (let dy = 0; dy < 2; dy++) {
+          for (let dx = 0; dx < 2; dx++) {
+            const idx = (y + dy) * w + (x + dx);
+            const o = idx * 4;
+            const Y = yPlane[idx];
+            rgba[o] = Math.round(Math.max(0, Math.min(255, Y + 1.402 * (cr - 128.0))));
+            rgba[o + 1] = Math.round(Math.max(0, Math.min(255, Y - 0.344136 * (cb - 128.0) - 0.714136 * (cr - 128.0))));
+            rgba[o + 2] = Math.round(Math.max(0, Math.min(255, Y + 1.772 * (cb - 128.0))));
+            rgba[o + 3] = 255;
+          }
+        }
+      }
+    }
+    return rgba;
+  };
+
+  const f0 = make420VideoFrame(0.0);
+  const f1 = make420VideoFrame(2.3);
+  const out0 = runBilateralCpu(f0, w, h, { dither: true, styleMode: STYLE_MODES.HYBRID }).cleanedRgba;
+  const out1 = runBilateralCpu(f1, w, h, { dither: true, styleMode: STYLE_MODES.HYBRID }).cleanedRgba;
+
+  let maxInY = 0;
+  let maxOutY = 0;
+  let maxInRg = 0;
+  let maxOutRg = 0;
+
+  for (let y = 4; y < h - 4; y++) {
+    for (let x = 4; x < w - 4; x++) {
+      const o = (y * w + x) * 4;
+      const lum = (a) => 0.299 * a[o] + 0.587 * a[o + 1] + 0.114 * a[o + 2];
+      const rg = (a) => a[o] - a[o + 1];
+      maxInY = Math.max(maxInY, Math.abs(lum(f1) - lum(f0)));
+      maxOutY = Math.max(maxOutY, Math.abs(lum(out1) - lum(out0)));
+      maxInRg = Math.max(maxInRg, Math.abs(rg(f1) - rg(f0)));
+      maxOutRg = Math.max(maxOutRg, Math.abs(rg(out1) - rg(out0)));
+    }
+  }
+
+  // Output temporal luminance fluctuation on line art must not amplify input jitter (previously spiked to 11.4 LSB)
+  assert.ok(
+    maxOutY <= maxInY + 0.45,
+    `expected zero temporal luma amplification along line art: in=${maxInY.toFixed(2)}, out=${maxOutY.toFixed(2)}`
+  );
+  // Output temporal opponent-chroma fluctuation must be strictly damped compared to raw 4:2:0 input
+  assert.ok(
+    maxOutRg < maxInRg,
+    `expected temporal chroma jitter reduction: in=${maxInRg.toFixed(2)}, out=${maxOutRg.toFixed(2)}`
+  );
+});

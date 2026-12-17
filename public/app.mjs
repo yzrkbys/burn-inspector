@@ -254,7 +254,7 @@ function cleanSingleFrameBatch(rgba, width, height, options) {
 }
 
 const STYLE_MODE_DESCRIPTIONS = {
-  [STYLE_MODES.ANIME_CEL]: '全面セル塗り事前分布: 主線境界を大津二値カラーライン整形しつつ、全帯域の1D横縞・2D色滲みを最大強度で除去します',
+  [STYLE_MODES.ANIME_CEL]: '全面セル塗り事前分布: 主線輝度を固定し線際色滲みをカラーライン射影しつつ、全帯域の1D横縞・2D色滲みを最大強度で除去します',
   [STYLE_MODES.ILLUSTRATION_WATERCOLOR]: 'イラスト・水彩事前分布: 淡い雲・空グラデ・紙目のベイズ保持率を高めつつ、色滲みと周期横縞を除去します',
   [STYLE_MODES.OIL_IMPASTO]: '油絵・厚塗り事前分布: 筆致の凹凸と2D等方色タッチを保持しつつ、1D周期横縞のみを選択除去します',
   [STYLE_MODES.PHOTOREAL]: '実写・フォト事前分布: 肌理・センサー粒子・遠景の雲や草木をベイズ推定で保持しつつ、生成焼けと色ムラを除去します',
@@ -276,13 +276,13 @@ function updateStyleSummaryText() {
   if (state.origRgba && state.regimeStats) {
     const rs = state.regimeStats;
     const tag = STYLE_MODE_SHORT_TAGS[state.styleMode] || '数理3分解';
-    els.styleModeSummary.textContent = `${tag} (σ̂ₙ=${Number(rs.sigmaN).toFixed(2)}): ①境界二値整形 ${Number(rs.stepPct).toFixed(1)}% ／ ②滲み消去・平坦化 ${Number(rs.cleanPct).toFixed(1)}% ／ ③ディテール保持 ${Number(rs.detailPct).toFixed(1)}%`;
+    els.styleModeSummary.textContent = `${tag} (σ̂ₙ=${Number(rs.sigmaN).toFixed(2)}): ①境界保護・色差射影 ${Number(rs.stepPct).toFixed(1)}% ／ ②滲み消去・平坦化 ${Number(rs.cleanPct).toFixed(1)}% ／ ③ディテール保持 ${Number(rs.detailPct).toFixed(1)}%`;
     return;
   }
   if (state.styleMode === STYLE_MODES.HYBRID) {
     if (!state.origRgba) {
       els.styleModeSummary.textContent =
-        '画素・周波数ごとに ①二値化・境界整形 ／ ②色滲み・周期横縞の消去 ／ ③背景ディテール保持 をベイズ事後確率で自動判定します';
+        '画素・周波数ごとに ①主線保護・境界色差射影 ／ ②色滲み・周期横縞の消去 ／ ③背景ディテール保持 をベイズ事後確率で連続判定します';
     } else {
       const flatPct = state.celAreaPct.toFixed(1);
       const structPct = Math.max(0, 100 - state.celAreaPct).toFixed(1);
@@ -582,7 +582,7 @@ function renderActiveView() {
     map: 'グレー正規化マップ',
     sine: 'サイン波検査',
     cleaned: state.molmoGrounding ? 'Molmo 3 ディープ除去後' : '除去後 (After)',
-    regime: '3分類数理マップ（白桃:①境界二値整形 / 赤:②滲み消去 / 緑:③ディテール保持 / 水色:平坦）',
+    regime: '3分類数理マップ（白桃:①境界保護・色差射影 / 赤:②滲み消去 / 緑:③ディテール保持 / 水色:平坦）',
     'molmo-mask': 'AIマスク（桃:強除去 / 緑:保護）',
   };
   if (els.afterModeBadge) {
