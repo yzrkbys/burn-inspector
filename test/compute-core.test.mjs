@@ -9,7 +9,11 @@ import {
   samplePatchMedianRgb,
   flattenConnectedBackground,
   computeBurnMetrics,
+  computeDetailRetention,
+  computeStructureProtectionMap,
+  estimateDonohoNoiseSigma,
   runBilateralCpu,
+  STYLE_MODES,
 } from '../public/compute-core.mjs';
 import { Mp4VideoMuxer, concatBytes } from '../public/mp4-muxer.mjs';
 import {
@@ -573,4 +577,367 @@ test('rgbaToI420Bt709Limited maps RGB to BT.709 limited-range I420', () => {
   for (let y = 0; y < 2; y++) for (let x = 0; x < 4; x++) px.set(x < 2 ? [255, 0, 0, 255] : [0, 0, 255, 255], (y * 4 + x) * 4);
   const yuv = rgbaToI420Bt709Limited(px, 4, 2);
   assert.deepEqual([...yuv.slice(8)], [102, 240, 240, 118]);
+});
+
+test('structure-guided hybrid mode cleans BOTH ink-enclosed and lineless open cel (1D stripes + 2D color bleed) at full cel strength while preserving faint lineless clouds and paper grain', () => {
+  const w = 180;
+  const h = 140;
+  const gt = new Uint8ClampedArray(w * h * 4);
+  const burned = new Uint8ClampedArray(w * h * 4);
+  // 0 = faint lineless sky clouds, 1 = ink-enclosed cel, 2 = lineless open cel + shadow step, 3 = paper grain/foliage, 9 = ink line
+  const zone = new Uint8Array(w * h);
+  const Y = new Float32Array(w * h);
+  const Cb = new Float32Array(w * h);
+  const Cr = new Float32Array(w * h);
+
+  for (let y = 0; y < h; y++) {
+    const stripe = Math.sin((2 * Math.PI * y) / 13) * 2.8;
+    const lumaBand = Math.sin((2 * Math.PI * y) / 17) * 1.1;
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const o = idx * 4;
+      // 2D isotropic mottled color bleed (`色滲み`)
+      const blotch = Math.sin(x * 0.22 + 0.7) * Math.cos(y * 0.24 - 0.3) * 3.2;
+
+      if (x < 60 && y > 70) {
+        const shadow = x > 32 ? -22 : 0;
+        gt.set([235 + shadow, 228 + shadow, 234 + shadow, 255], o);
+        zone[idx] = 2;
+      } else if (Math.hypot(x - 130, y - 95) < 26) {
+        if (Math.abs(Math.hypot(x - 130, y - 95) - 25) < 1.3) {
+          gt.set([25, 22, 28, 255], o);
+          zone[idx] = 9;
+        } else {
+          gt.set([238, 192, 172, 255], o);
+          zone[idx] = 1;
+        }
+      } else if (y < 68) {
+        const cloud = Math.pow(Math.max(0, Math.sin(x * 0.095) * Math.cos(y * 0.11)), 1.25);
+        const sky = 182 - y * 0.15;
+        gt.set([Math.round(sky - 18 + cloud * 22), Math.round(sky - 2 + cloud * 14), Math.round(sky + 22 + cloud * 3), 255], o);
+        zone[idx] = 0;
+      } else {
+        const grain = (Math.sin(x * 1.1 + y * 0.7) + Math.cos(x * 0.6 - y * 1.2)) * 2.1;
+        gt.set([Math.round(142 + grain), Math.round(158 + grain * 1.05), Math.round(134 + grain * 0.9), 255], o);
+        zone[idx] = 3;
+      }
+
+      const isLine = zone[idx] === 9;
+      const bS = isLine ? 0 : stripe + blotch;
+      const bL = isLine ? 0 : lumaBand;
+      burned[o] = Math.round(Math.max(0, Math.min(255, gt[o] + bS + bL)));
+      burned[o + 1] = Math.round(Math.max(0, Math.min(255, gt[o + 1] - bS * 0.85 + bL)));
+      burned[o + 2] = Math.round(Math.max(0, Math.min(255, gt[o + 2] + bS * 0.35 + bL)));
+      burned[o + 3] = 255;
+      Y[idx] = 0.299 * burned[o] + 0.587 * burned[o + 1] + 0.114 * burned[o + 2];
+      Cb[idx] = -0.168736 * burned[o] - 0.331264 * burned[o + 1] + 0.5 * burned[o + 2] + 128.0;
+      Cr[idx] = 0.5 * burned[o] - 0.418688 * burned[o + 1] - 0.081312 * burned[o + 2] + 128.0;
+    }
+  }
+
+  const keepMap = computeStructureProtectionMap(Y, w, h, 5.5, STYLE_MODES.HYBRID, 1.0, Cb, Cr);
+  let enclosedKeep = 0, enclosedN = 0, openCelKeep = 0, openCelN = 0, grainKeep = 0, grainN = 0;
+  for (let i = 0; i < w * h; i++) {
+    if (zone[i] === 1) { enclosedKeep += keepMap[i]; enclosedN++; }
+    else if (zone[i] === 2) { openCelKeep += keepMap[i]; openCelN++; }
+    else if (zone[i] === 3) { grainKeep += keepMap[i]; grainN++; }
+  }
+  assert.ok(enclosedKeep / enclosedN < 0.05, `enclosed cel must receive full cel cleanup, got keep=${enclosedKeep / enclosedN}`);
+  assert.ok(openCelKeep / openCelN < 0.05, `lineless open cel must also receive full cel cleanup, got keep=${openCelKeep / openCelN}`);
+  assert.ok(grainKeep / grainN > 0.75, `2D paper grain/foliage must receive strong protection, got keep=${grainKeep / grainN}`);
+
+  const celAll = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.ANIME_CEL });
+  const hybrid = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.HYBRID });
+
+  const rmseZone = (rgba, z) => {
+    let err = 0, cnt = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (zone[i] !== z) continue;
+      const o = i * 4;
+      for (let c = 0; c < 3; c++) {
+        err += (rgba[o + c] - gt[o + c]) ** 2;
+        cnt++;
+      }
+    }
+    return Math.sqrt(err / cnt);
+  };
+
+  // 1) Both ink-enclosed AND lineless open cel (with 2D color bleed!) must match ANIME_CEL within 0.05 RMSE
+  const rmseCelOpen = rmseZone(celAll.cleanedRgba, 2);
+  const rmseHybOpen = rmseZone(hybrid.cleanedRgba, 2);
+  assert.ok(
+    rmseHybOpen <= rmseCelOpen + 0.05,
+    `hybrid (${rmseHybOpen}) must match full cel (${rmseCelOpen}) on lineless cel + 2D color bleed`
+  );
+
+  // 2) Faint lineless clouds and 2D paper grain must be preserved dramatically better than global ANIME_CEL
+  const rmseCelCloud = rmseZone(celAll.cleanedRgba, 0);
+  const rmseHybCloud = rmseZone(hybrid.cleanedRgba, 0);
+  assert.ok(rmseHybCloud < rmseCelCloud * 0.72, `hybrid (${rmseHybCloud}) should preserve clouds far better than global cel (${rmseCelCloud})`);
+
+  const rmseCelGrain = rmseZone(celAll.cleanedRgba, 3);
+  const rmseHybGrain = rmseZone(hybrid.cleanedRgba, 3);
+  assert.ok(rmseHybGrain < rmseCelGrain * 0.65, `hybrid (${rmseHybGrain}) should preserve 2D grain far better than global cel (${rmseCelGrain})`);
+  assert.ok(hybrid.detailRetentionPct >= 95, `expected >=95% detail retention, got ${hybrid.detailRetentionPct}`);
+});
+
+test('watercolor and oil-impasto modes preserve paper grain and impasto relief while removing horizontal stripes', () => {
+  const w = 96;
+  const h = 96;
+  const gt = new Uint8ClampedArray(w * h * 4);
+  const burned = new Uint8ClampedArray(w * h * 4);
+
+  for (let y = 0; y < h; y++) {
+    const stripe = Math.sin((2 * Math.PI * y) / 14) * 3.0;
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      // Brushstroke luma relief + 2D broken-color paint dab
+      const ridge = Math.sin(x * 0.65 - y * 0.45) * 4.0;
+      const dab = Math.sin(x * 0.35) * Math.sin(y * 0.32) * 5.5;
+      gt[o] = Math.round(155 + ridge + dab);
+      gt[o + 1] = Math.round(145 + ridge - dab * 0.4);
+      gt[o + 2] = Math.round(132 + ridge - dab);
+      gt[o + 3] = 255;
+
+      burned[o] = Math.round(gt[o] + stripe);
+      burned[o + 1] = Math.round(gt[o + 1] - stripe * 0.85);
+      burned[o + 2] = Math.round(gt[o + 2] + stripe * 0.35);
+      burned[o + 3] = 255;
+    }
+  }
+
+  const celOut = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.ANIME_CEL });
+  const oilOut = runBilateralCpu(burned, w, h, { radius: 24, stride: 4, dither: false, styleMode: STYLE_MODES.OIL_IMPASTO });
+
+  const retCel = computeDetailRetention(gt, celOut.cleanedRgba, w, h);
+  const retOil = computeDetailRetention(gt, oilOut.cleanedRgba, w, h);
+  assert.ok(retCel < 50, `global cel wipes subtle impasto relief (${retCel}%)`);
+  assert.ok(retOil > 96, `oil-impasto mode preserves >96% impasto relief (${retOil}%)`);
+});
+
+test('preserves >92% of whisper-thin horizontally elongated video clouds (+2.5 LSB cirrus & gradual veils) while cleaning cel 2D bleed', () => {
+  const w = 240;
+  const h = 160;
+  const gt = new Uint8ClampedArray(w * h * 4);
+  const burned = new Uint8ClampedArray(w * h * 4);
+  const zone = new Uint8Array(w * h); // 1 = thin horizontal cirrus, 2 = gradual cloud veil, 4 = open cel + 2D bleed
+
+  for (let y = 0; y < h; y++) {
+    const stripe = Math.sin((2 * Math.PI * y) / 14) * 2.5;
+    const lumaRipple = Math.sin((2 * Math.PI * y) / 14) * 0.65;
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const o = idx * 4;
+      const blotch = Math.sin(x * 0.21 + 0.5) * Math.cos(y * 0.23 - 0.4) * 2.8;
+
+      if (y >= 112) {
+        const base = x > 120 ? [239, 191, 169] : [236, 231, 237];
+        gt.set([base[0], base[1], base[2], 255], o);
+        zone[idx] = 4;
+      } else {
+        const skyR = 118 + y * 0.12;
+        const skyG = 166 + y * 0.1;
+        const skyB = 218 - y * 0.04;
+        const c1 = Math.exp(-((x - 120) ** 2) / (2 * 70 ** 2)) * Math.exp(-((y - 34) ** 2) / (2 * 6.5 ** 2)) * 3.1;
+        const c2 = Math.exp(-((x - 55) ** 2) / (2 * 45 ** 2)) * Math.exp(-((y - 78) ** 2) / (2 * 18 ** 2)) * 4.2;
+        const lift = c1 + c2;
+        gt.set([Math.round(skyR + lift * 1.18), Math.round(skyG + lift * 1.02), Math.round(skyB + lift * 0.48), 255], o);
+        if (c1 > 0.9) zone[idx] = 1;
+        else if (c2 > 0.9 && c2 < 3.4) zone[idx] = 2;
+      }
+
+      const bC = stripe + (zone[idx] === 4 ? blotch : blotch * 0.5);
+      burned[o] = Math.round(Math.max(0, Math.min(255, gt[o] + bC + lumaRipple)));
+      burned[o + 1] = Math.round(Math.max(0, Math.min(255, gt[o + 1] - bC * 0.85 + lumaRipple)));
+      burned[o + 2] = Math.round(Math.max(0, Math.min(255, gt[o + 2] + bC * 0.35 + lumaRipple)));
+      burned[o + 3] = 255;
+    }
+  }
+
+  const celOut = runBilateralCpu(burned, w, h, { radius: 32, stride: 4, dither: false, styleMode: STYLE_MODES.ANIME_CEL });
+  const hybOut = runBilateralCpu(burned, w, h, { radius: 32, stride: 4, dither: false, styleMode: STYLE_MODES.HYBRID, cloudSensitivity: 1.0 });
+
+  const cloudSurvival = (arr, z) => {
+    let gtLift = 0, outLift = 0;
+    for (let y = 0; y < 112; y++) {
+      const skyY = 0.299 * (118 + y * 0.12) + 0.587 * (166 + y * 0.1) + 0.114 * (218 - y * 0.04);
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        if (zone[idx] !== z) continue;
+        const o = idx * 4;
+        gtLift += Math.max(0, 0.299 * gt[o] + 0.587 * gt[o + 1] + 0.114 * gt[o + 2] - skyY);
+        outLift += Math.max(0, 0.299 * arr[o] + 0.587 * arr[o + 1] + 0.114 * arr[o + 2] - skyY);
+      }
+    }
+    return (outLift / gtLift) * 100;
+  };
+
+  const celCirrusSurv = cloudSurvival(celOut.cleanedRgba, 1);
+  const hybCirrusSurv = cloudSurvival(hybOut.cleanedRgba, 1);
+  const hybVeilSurv = cloudSurvival(hybOut.cleanedRgba, 2);
+
+  assert.ok(celCirrusSurv < 68, `expected global cel to shave thin cirrus (<68%), got ${celCirrusSurv.toFixed(1)}%`);
+  assert.ok(hybCirrusSurv > 92, `expected hybrid to preserve >92% of thin cirrus, got ${hybCirrusSurv.toFixed(1)}%`);
+  assert.ok(hybVeilSurv > 95, `expected hybrid to preserve >95% of gradual cloud veil, got ${hybVeilSurv.toFixed(1)}%`);
+});
+
+test('3-way mathematical decomposition projects bimodal line-art chromatic edge halos onto 2-tone color line and reports accurate 3-class regimeStats', () => {
+  const w = 128;
+  const h = 96;
+  const gt = new Uint8ClampedArray(w * h * 4);
+  const haloed = new Uint8ClampedArray(w * h * 4);
+  const haloMask = new Uint8Array(w * h);
+
+  // Diagonal anti-aliased dark ink line separating cream skin [240, 194, 172] and pale blouse [234, 232, 238],
+  // corrupted along the boundary by off-line green/magenta VAE chromatic edge halo (+14 Cr / -12 Cb)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const o = idx * 4;
+      const dist = (x - (44 + y * 0.42)) / 1.15;
+      // Smooth anti-aliased ink line centered at dist = 0
+      const inkT = Math.min(1.0, Math.max(0.0, Math.abs(dist) / 1.5));
+      const bgRgb = dist < 0 ? [240, 194, 172] : [234, 232, 238];
+      const inkRgb = [26, 22, 30];
+      const r = Math.round(inkRgb[0] + (bgRgb[0] - inkRgb[0]) * inkT);
+      const g = Math.round(inkRgb[1] + (bgRgb[1] - inkRgb[1]) * inkT);
+      const b = Math.round(inkRgb[2] + (bgRgb[2] - inkRgb[2]) * inkT);
+      gt.set([r, g, b, 255], o);
+
+      // Add off-line magenta/green VAE chromatic halo right on the transition skirt (0.35 < |dist| < 2.2)
+      const isSkirt = Math.abs(dist) > 0.35 && Math.abs(dist) < 2.2;
+      const haloSign = dist < 0 ? 1 : -1;
+      const hR = isSkirt ? 11 * haloSign : 0;
+      const hG = isSkirt ? -10 * haloSign : 0;
+      const hB = isSkirt ? 6 * haloSign : 0;
+      if (isSkirt) haloMask[idx] = 1;
+
+      haloed[o] = Math.max(0, Math.min(255, r + hR));
+      haloed[o + 1] = Math.max(0, Math.min(255, g + hG));
+      haloed[o + 2] = Math.max(0, Math.min(255, b + hB));
+      haloed[o + 3] = 255;
+    }
+  }
+
+  // Donoho 2D diagonal MAD noise estimator ignores smooth ramps/edges and stays near quantization floor
+  const sigmaClean = estimateDonohoNoiseSigma(haloed, w, h);
+  assert.ok(sigmaClean >= 0.28 && sigmaClean <= 0.45, `expected low MAD noise floor, got ${sigmaClean}`);
+
+  const res = runBilateralCpu(haloed, w, h, {
+    radius: 24,
+    dither: false,
+    styleMode: STYLE_MODES.HYBRID,
+  });
+
+  // 1) Chromatic off-line halo RMSE along bimodal boundary skirt must drop by >55%
+  const skirtChromaRmse = (arr) => {
+    let sum = 0;
+    let cnt = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (!haloMask[i]) continue;
+      const o = i * 4;
+      const cbA = -0.168736 * arr[o] - 0.331264 * arr[o + 1] + 0.5 * arr[o + 2];
+      const crA = 0.5 * arr[o] - 0.418688 * arr[o + 1] - 0.081312 * arr[o + 2];
+      const cbG = -0.168736 * gt[o] - 0.331264 * gt[o + 1] + 0.5 * gt[o + 2];
+      const crG = 0.5 * gt[o] - 0.418688 * gt[o + 1] - 0.081312 * gt[o + 2];
+      sum += (cbA - cbG) ** 2 + (crA - crG) ** 2;
+      cnt++;
+    }
+    return Math.sqrt(sum / Math.max(1, cnt));
+  };
+
+  const beforeHalo = skirtChromaRmse(haloed);
+  const afterHalo = skirtChromaRmse(res.cleanedRgba);
+  assert.ok(
+    afterHalo < beforeHalo * 0.45,
+    `expected Otsu bimodal color-line projection to cut line-edge chroma halo by >55%: ${beforeHalo.toFixed(2)} -> ${afterHalo.toFixed(2)}`
+  );
+
+  // 2) regimeStats & 3-class regimeMapRgba must be populated and sum to ~100%
+  assert.ok(res.regimeStats, 'regimeStats returned');
+  assert.ok(res.regimeStats.stepPct > 1.5, `expected bimodal line stepPct > 1.5%, got ${res.regimeStats.stepPct}%`);
+  assert.ok(res.regimeStats.cleanPct > 70, `expected flat cel cleanPct > 70%, got ${res.regimeStats.cleanPct}%`);
+  const pctSum = res.regimeStats.stepPct + res.regimeStats.cleanPct + res.regimeStats.detailPct;
+  assert.ok(Math.abs(pctSum - 100) <= 0.2, `expected 3-regime percentages to sum to 100%, got ${pctSum}`);
+  assert.equal(res.regimeMapRgba.length, w * h * 4);
+});
+
+test('C0-continuous soft-Otsu chroma projection & edge luma lock eliminate temporal line-art wobble across 4:2:0 video frames', () => {
+  const w = 64;
+  const h = 64;
+
+  const make420VideoFrame = (codecSeed) => {
+    const yPlane = new Float32Array(w * h);
+    const cbFull = new Float32Array(w * h);
+    const crFull = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        const dist = Math.abs(x - (24.2 + y * 0.31));
+        const t = Math.min(1.0, dist / 1.45);
+        const r = 25 + (238 - 25) * t;
+        const g = 22 + (175 - 22) * t;
+        const b = 28 + (145 - 28) * t;
+        yPlane[idx] = 0.299 * r + 0.587 * g + 0.114 * b + Math.sin(x * 1.3 + y * 0.9 + codecSeed) * 0.8;
+        cbFull[idx] = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0;
+        crFull[idx] = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0;
+      }
+    }
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 2) {
+        const cb =
+          0.25 * (cbFull[y * w + x] + cbFull[y * w + x + 1] + cbFull[(y + 1) * w + x] + cbFull[(y + 1) * w + x + 1]) +
+          Math.cos(x + y + codecSeed) * 1.6;
+        const cr =
+          0.25 * (crFull[y * w + x] + crFull[y * w + x + 1] + crFull[(y + 1) * w + x] + crFull[(y + 1) * w + x + 1]) +
+          Math.sin(x - y + codecSeed) * 1.6;
+        for (let dy = 0; dy < 2; dy++) {
+          for (let dx = 0; dx < 2; dx++) {
+            const idx = (y + dy) * w + (x + dx);
+            const o = idx * 4;
+            const Y = yPlane[idx];
+            rgba[o] = Math.round(Math.max(0, Math.min(255, Y + 1.402 * (cr - 128.0))));
+            rgba[o + 1] = Math.round(Math.max(0, Math.min(255, Y - 0.344136 * (cb - 128.0) - 0.714136 * (cr - 128.0))));
+            rgba[o + 2] = Math.round(Math.max(0, Math.min(255, Y + 1.772 * (cb - 128.0))));
+            rgba[o + 3] = 255;
+          }
+        }
+      }
+    }
+    return rgba;
+  };
+
+  const f0 = make420VideoFrame(0.0);
+  const f1 = make420VideoFrame(2.3);
+  const out0 = runBilateralCpu(f0, w, h, { dither: true, styleMode: STYLE_MODES.HYBRID }).cleanedRgba;
+  const out1 = runBilateralCpu(f1, w, h, { dither: true, styleMode: STYLE_MODES.HYBRID }).cleanedRgba;
+
+  let maxInY = 0;
+  let maxOutY = 0;
+  let maxInRg = 0;
+  let maxOutRg = 0;
+
+  for (let y = 4; y < h - 4; y++) {
+    for (let x = 4; x < w - 4; x++) {
+      const o = (y * w + x) * 4;
+      const lum = (a) => 0.299 * a[o] + 0.587 * a[o + 1] + 0.114 * a[o + 2];
+      const rg = (a) => a[o] - a[o + 1];
+      maxInY = Math.max(maxInY, Math.abs(lum(f1) - lum(f0)));
+      maxOutY = Math.max(maxOutY, Math.abs(lum(out1) - lum(out0)));
+      maxInRg = Math.max(maxInRg, Math.abs(rg(f1) - rg(f0)));
+      maxOutRg = Math.max(maxOutRg, Math.abs(rg(out1) - rg(out0)));
+    }
+  }
+
+  // Output temporal luminance fluctuation on line art must not amplify input jitter (previously spiked to 11.4 LSB)
+  assert.ok(
+    maxOutY <= maxInY + 0.45,
+    `expected zero temporal luma amplification along line art: in=${maxInY.toFixed(2)}, out=${maxOutY.toFixed(2)}`
+  );
+  // Output temporal opponent-chroma fluctuation must be strictly damped compared to raw 4:2:0 input
+  assert.ok(
+    maxOutRg < maxInRg,
+    `expected temporal chroma jitter reduction: in=${maxInRg.toFixed(2)}, out=${maxOutRg.toFixed(2)}`
+  );
 });

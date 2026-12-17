@@ -57,9 +57,13 @@
             <input type="radio" name="view-mode" value="cleaned">
             <span>⑤ 除去結果そのもの（1:1）</span>
           </label>
+          <label class="mode-pill">
+            <input type="radio" name="view-mode" value="regime">
+            <span>⑥ 3分類数理マップ</span>
+          </label>
           <label class="mode-pill" id="pill-molmo-mask" hidden>
             <input type="radio" name="view-mode" value="molmo-mask">
-            <span>⑥ AIマスク領域（強除去／保護）</span>
+            <span>⑦ AIマスク領域（強除去／保護）</span>
           </label>
         </div>
 
@@ -176,9 +180,38 @@
 
       <section class="panel-card">
         <h2>2. 横縞・色滲みクレンジング</h2>
-        <p class="panel-desc">主線・文字・輪郭を保護したまま、塗り内部の微細な色滲み縞だけをローカル除去します。</p>
+        <p class="panel-desc">多重解像度ウェーブレット・ベイズ推定（MAD自動ノイズ推定）＋連続大津カラーライン色差射影により、主線のサブピクセル輝度（動画での線の安定性）を厳密保護しつつ、①線際色滲み除去・②面滲み／横縞消去・③背景ディテール保持を自動分解します。</p>
 
-        <div class="metrics-grid" aria-label="平坦領域のノイズ計測スコア">
+        <fieldset class="style-mode-fieldset">
+          <legend>画風・領域適応モード</legend>
+          <div class="style-mode-grid">
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="hybrid" class="visually-hidden" checked>
+              <span>自動・汎用3分解</span>
+            </label>
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="anime-cel" class="visually-hidden">
+              <span>全面セル塗り</span>
+            </label>
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="illustration-watercolor" class="visually-hidden">
+              <span>イラスト・水彩</span>
+            </label>
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="oil-impasto" class="visually-hidden">
+              <span>油絵・厚塗り</span>
+            </label>
+            <label class="style-chip">
+              <input type="radio" name="style-mode" value="photoreal" class="visually-hidden">
+              <span>実写・フォト</span>
+            </label>
+          </div>
+          <p class="style-mode-summary" id="style-mode-summary" role="status">
+            画素・周波数ごとに ①主線保護・境界色差射影 ／ ②色滲み・周期横縞の消去 ／ ③背景ディテール保持 をベイズ事後確率で連続判定します
+          </p>
+        </fieldset>
+
+        <div class="metrics-grid metrics-grid-3" aria-label="平坦領域のノイズ計測とディテール保持スコア">
           <div class="metric-box">
             <span class="metric-title">横縞色滲み指数</span>
             <strong class="metric-val" id="metric-stripe">— → —</strong>
@@ -187,6 +220,18 @@
             <span class="metric-title">平坦部 色差σ</span>
             <strong class="metric-val" id="metric-chroma">— → —</strong>
           </div>
+          <div class="metric-box">
+            <span class="metric-title">ディテール保持率</span>
+            <strong class="metric-val" id="metric-detail">—</strong>
+          </div>
+        </div>
+
+        <div class="field-row" id="row-cloud-sens">
+          <div class="field-label">
+            <label for="rng-cloud-sens">ディテール保持バイアス（ベイズ事前感度）</label>
+            <output id="out-cloud-sens" for="rng-cloud-sens">1.0x (標準)</output>
+          </div>
+          <input type="range" id="rng-cloud-sens" min="0.4" max="2.2" step="0.1" value="1.0">
         </div>
 
         <div class="field-row">

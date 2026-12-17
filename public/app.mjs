@@ -3,7 +3,9 @@ import {
   renderSineBandingCheck,
   samplePatchMedianRgb,
   computeBurnMetrics,
+  computeDetailRetention,
   runBilateralCpu,
+  STYLE_MODES,
 } from './compute-core.mjs';
 import {
   processEntireVideo,
@@ -57,6 +59,10 @@ const els = {
   spotList: document.getElementById('spot-list'),
   metricStripe: document.getElementById('metric-stripe'),
   metricChroma: document.getElementById('metric-chroma'),
+  metricDetail: document.getElementById('metric-detail'),
+  styleModeSummary: document.getElementById('style-mode-summary'),
+  rngCloudSens: document.getElementById('rng-cloud-sens'),
+  outCloudSens: document.getElementById('out-cloud-sens'),
   rngRadius: document.getElementById('rng-radius'),
   outRadius: document.getElementById('out-radius'),
   rngChromaSigma: document.getElementById('rng-chroma-sigma'),
@@ -115,6 +121,11 @@ const state = {
   cleanedRgba: null,
   naturalBoostRgba: null,
   isolatedMapRgba: null,
+  regimeMapRgba: null,
+  regimeStats: null,
+  celAreaPct: 0,
+  baseDetailRetentionPct: null,
+  styleMode: STYLE_MODES.HYBRID,
   molmoMaskRgba: null,
   molmoStrongRgba: null,
   molmoGrounding: null,
@@ -201,10 +212,20 @@ try {
       new Uint8ClampedArray(data.cleanedBuffer),
       new Uint8ClampedArray(data.naturalBoostBuffer),
       new Uint8ClampedArray(data.isolatedMapBuffer),
+      data.regimeMapBuffer ? new Uint8ClampedArray(data.regimeMapBuffer) : null,
+      data.celAreaPct ?? 0,
+      data.regimeStats ?? null,
+      data.detailRetentionPct ?? null,
       data.beforeMetrics,
       data.afterMetrics,
       `${data.backend} (${data.elapsedMs} ms)`
     );
+  });
+  computeWorker.addEventListener('error', () => {
+    computeWorker = null;
+    if (state.origRgba && !state.isBatchRunning) {
+      triggerCompute();
+    }
   });
 } catch {
   computeWorker = null;
@@ -232,27 +253,87 @@ function cleanSingleFrameBatch(rgba, width, height, options) {
   return Promise.resolve(out.cleanedRgba);
 }
 
-function updateMetricsReadout(beforeMetrics, afterMetrics) {
+const STYLE_MODE_DESCRIPTIONS = {
+  [STYLE_MODES.ANIME_CEL]: '全面セル塗り事前分布: 主線輝度を固定し線際色滲みをカラーライン射影しつつ、全帯域の1D横縞・2D色滲みを最大強度で除去します',
+  [STYLE_MODES.ILLUSTRATION_WATERCOLOR]: 'イラスト・水彩事前分布: 淡い雲・空グラデ・紙目のベイズ保持率を高めつつ、色滲みと周期横縞を除去します',
+  [STYLE_MODES.OIL_IMPASTO]: '油絵・厚塗り事前分布: 筆致の凹凸と2D等方色タッチを保持しつつ、1D周期横縞のみを選択除去します',
+  [STYLE_MODES.PHOTOREAL]: '実写・フォト事前分布: 肌理・センサー粒子・遠景の雲や草木をベイズ推定で保持しつつ、生成焼けと色ムラを除去します',
+};
+
+const STYLE_MODE_SHORT_TAGS = {
+  [STYLE_MODES.HYBRID]: '数理3分解',
+  [STYLE_MODES.ANIME_CEL]: '全面セル3分解',
+  [STYLE_MODES.ILLUSTRATION_WATERCOLOR]: '水彩・背景3分解',
+  [STYLE_MODES.OIL_IMPASTO]: '油絵・厚塗り3分解',
+  [STYLE_MODES.PHOTOREAL]: '実写3分解',
+};
+
+function updateStyleSummaryText() {
+  if (els.rngCloudSens) {
+    els.rngCloudSens.disabled = state.styleMode === STYLE_MODES.ANIME_CEL;
+  }
+  if (!els.styleModeSummary) return;
+  if (state.origRgba && state.regimeStats) {
+    const rs = state.regimeStats;
+    const tag = STYLE_MODE_SHORT_TAGS[state.styleMode] || '数理3分解';
+    els.styleModeSummary.textContent = `${tag} (σ̂ₙ=${Number(rs.sigmaN).toFixed(2)}): ①境界保護・色差射影 ${Number(rs.stepPct).toFixed(1)}% ／ ②滲み消去・平坦化 ${Number(rs.cleanPct).toFixed(1)}% ／ ③ディテール保持 ${Number(rs.detailPct).toFixed(1)}%`;
+    return;
+  }
+  if (state.styleMode === STYLE_MODES.HYBRID) {
+    if (!state.origRgba) {
+      els.styleModeSummary.textContent =
+        '画素・周波数ごとに ①主線保護・境界色差射影 ／ ②色滲み・周期横縞の消去 ／ ③背景ディテール保持 をベイズ事後確率で連続判定します';
+    } else {
+      const flatPct = state.celAreaPct.toFixed(1);
+      const structPct = Math.max(0, 100 - state.celAreaPct).toFixed(1);
+      els.styleModeSummary.textContent = `数理3分解: ②滲み消去・平坦化 ${flatPct}% ／ ①③境界・ディテール保持 ${structPct}%`;
+    }
+  } else {
+    els.styleModeSummary.textContent = STYLE_MODE_DESCRIPTIONS[state.styleMode] || '';
+  }
+}
+
+function updateMetricsReadout(beforeMetrics, afterMetrics, detailRetentionPct = null) {
   if (!beforeMetrics || !afterMetrics) return;
   const sBefore = beforeMetrics.stripeScore;
   const sAfter = afterMetrics.stripeScore;
   const dropPct = sBefore > 0.01 ? Math.round(((sBefore - sAfter) / sBefore) * 100) : 0;
   els.metricStripe.textContent = `${sBefore.toFixed(2)} → ${sAfter.toFixed(2)} (${dropPct >= 0 ? '-' : '+'}${Math.abs(dropPct)}%)`;
   els.metricChroma.textContent = `${beforeMetrics.chromaStd.toFixed(2)} → ${afterMetrics.chromaStd.toFixed(2)}`;
+  if (els.metricDetail && detailRetentionPct !== null) {
+    els.metricDetail.textContent = `${detailRetentionPct.toFixed(1)}%`;
+  }
 }
 
-function applyComputedBuffers(cleaned, boost, map, beforeMetrics, afterMetrics, statusLabel) {
+function applyComputedBuffers(
+  cleaned,
+  boost,
+  map,
+  regimeMap,
+  celAreaPct,
+  regimeStats,
+  detailRetentionPct,
+  beforeMetrics,
+  afterMetrics,
+  statusLabel
+) {
   state.baseGentleCleanedRgba = cleaned;
   state.naturalBoostRgba = boost;
   state.isolatedMapRgba = map;
+  state.regimeMapRgba = regimeMap;
+  state.celAreaPct = celAreaPct;
+  state.regimeStats = regimeStats;
+  state.baseDetailRetentionPct = detailRetentionPct;
   state.beforeMetrics = beforeMetrics;
   state.baseAfterMetrics = afterMetrics;
+
+  updateStyleSummaryText();
 
   if (state.molmoGrounding && state.molmoStrongRgba) {
     reapplyMolmoSynthesis();
   } else {
     state.cleanedRgba = cleaned;
-    updateMetricsReadout(beforeMetrics, afterMetrics);
+    updateMetricsReadout(beforeMetrics, afterMetrics, detailRetentionPct);
   }
 
   els.engineStatus.textContent = statusLabel;
@@ -271,12 +352,14 @@ function getOptionsFromControls() {
     stride: 4,
     lumaSigma: Number(els.rngLumaSigma.value),
     chromaSigma: Number(els.rngChromaSigma.value),
+    cloudSensitivity: els.rngCloudSens ? Number(els.rngCloudSens.value) : 1.0,
     passes: Number(els.rngPasses.value),
     lumaBoost: Math.round(chromaBoost * 0.6),
     chromaBoost,
     dither: els.chkDither.checked,
     flattenBg: els.chkFlattenBg.checked,
     bgTolerance: 16,
+    styleMode: state.styleMode,
   };
 }
 
@@ -308,6 +391,10 @@ function triggerCompute() {
         out.cleanedRgba,
         out.naturalBoostRgba,
         out.isolatedMapRgba,
+        out.regimeMapRgba,
+        out.celAreaPct,
+        out.regimeStats ?? null,
+        out.detailRetentionPct,
         out.beforeMetrics,
         out.afterMetrics,
         `CPU Main (${ms} ms)`
@@ -495,6 +582,7 @@ function renderActiveView() {
     map: 'グレー正規化マップ',
     sine: 'サイン波検査',
     cleaned: state.molmoGrounding ? 'Molmo 3 ディープ除去後' : '除去後 (After)',
+    regime: '3分類数理マップ（白桃:①境界保護・色差射影 / 赤:②滲み消去 / 緑:③ディテール保持 / 水色:平坦）',
     'molmo-mask': 'AIマスク（桃:強除去 / 緑:保護）',
   };
   if (els.afterModeBadge) {
@@ -517,6 +605,8 @@ function renderActiveView() {
       pixels = renderSineBandingCheck(activeSource, w, h, 10);
     } else if (state.viewMode === 'cleaned') {
       pixels = state.cleanedRgba || state.origRgba;
+    } else if (state.viewMode === 'regime') {
+      pixels = state.regimeMapRgba || state.origRgba;
     } else if (state.viewMode === 'molmo-mask') {
       pixels = state.molmoMaskRgba || state.origRgba;
     }
@@ -582,6 +672,8 @@ function captureCurrentVideoFrame({ runClean = true } = {}) {
     state.cleanedRgba = null;
     state.naturalBoostRgba = null;
     state.isolatedMapRgba = null;
+    state.regimeMapRgba = null;
+  state.regimeStats = null;
   }
 
   updateOrigOverlayCanvas();
@@ -825,6 +917,8 @@ async function loadImageSource(blobOrUrl, nameHint = 'image.png', mimeHint = '')
   state.cleanedRgba = null;
   state.naturalBoostRgba = null;
   state.isolatedMapRgba = null;
+  state.regimeMapRgba = null;
+  state.regimeStats = null;
 
   els.emptyPrompt.hidden = true;
   els.viewportFrame.hidden = false;
@@ -1125,6 +1219,13 @@ function syncLabels() {
   const g = Number(els.rngLevelsGain.value);
   const halfSpan = (128 / g).toFixed(1);
   els.outLevelsGain.textContent = `${g}x (±${halfSpan}階調)`;
+  if (els.outCloudSens && els.rngCloudSens) {
+    const cs = Number(els.rngCloudSens.value);
+    const tag = cs >= 1.35 ? ' (微細ディテール重視)' : cs <= 0.75 ? ' (滲み消去優先)' : Math.abs(cs - 1.0) < 0.05 ? ' (標準)' : '';
+    const txt = `${cs.toFixed(1)}x${tag}`;
+    els.outCloudSens.textContent = txt;
+    els.rngCloudSens.setAttribute('aria-valuetext', txt);
+  }
   els.outRadius.textContent = `${els.rngRadius.value} px`;
   els.outChromaSigma.textContent = Number(els.rngChromaSigma.value).toFixed(1);
   els.outPasses.textContent = `${els.rngPasses.value}回`;
@@ -1189,7 +1290,7 @@ function clearMolmoState(restoreGentle = false) {
 
   if (restoreGentle && state.baseGentleCleanedRgba) {
     state.cleanedRgba = state.baseGentleCleanedRgba;
-    updateMetricsReadout(state.beforeMetrics, state.baseAfterMetrics);
+    updateMetricsReadout(state.beforeMetrics, state.baseAfterMetrics, state.baseDetailRetentionPct);
     els.engineStatus.textContent = '通常クレンジングへ復帰';
     renderActiveView();
   }
@@ -1216,7 +1317,8 @@ function reapplyMolmoSynthesis() {
   state.molmoMaskRgba = res.maskOverlayRgba;
 
   const afterMetrics = computeBurnMetrics(res.hybridCleanedRgba, state.width, state.height);
-  updateMetricsReadout(state.beforeMetrics, afterMetrics);
+  const detailPct = computeDetailRetention(state.origRgba, res.hybridCleanedRgba, state.width, state.height);
+  updateMetricsReadout(state.beforeMetrics, afterMetrics, detailPct);
   return res;
 }
 
@@ -1233,8 +1335,9 @@ async function rebuildMolmoStrongAndSynthesize() {
       chromaSigma: Number(els.rngMolmoSigma?.value || 11.5),
       passes: 3,
       dither: els.chkDither.checked,
-      flattenBg: els.chkMolmoBg ? els.chkMolmoBg.checked : true,
+      flattenBg: els.chkFlattenBg.checked,
       bgTolerance: 16,
+      styleMode: STYLE_MODES.ANIME_CEL,
     }
   );
   state.molmoStrongRgba = strongRgba;
@@ -1474,6 +1577,16 @@ document.querySelectorAll('input[name="view-mode"]').forEach((radio) => {
   });
 });
 
+document.querySelectorAll('input[name="style-mode"]').forEach((radio) => {
+  radio.addEventListener('change', () => {
+    if (radio.checked) {
+      state.styleMode = radio.value;
+      updateStyleSummaryText();
+      triggerCompute();
+    }
+  });
+});
+
 els.chkInspectCleaned.addEventListener('change', renderActiveView);
 els.chkSplitCompare.addEventListener('change', renderActiveView);
 
@@ -1482,7 +1595,8 @@ els.rngLevelsGain.addEventListener('input', () => {
   renderActiveView();
 });
 
-[els.rngRadius, els.rngChromaSigma, els.rngPasses, els.rngLumaSigma, els.rngChromaBoost].forEach((el) => {
+[els.rngCloudSens, els.rngRadius, els.rngChromaSigma, els.rngPasses, els.rngLumaSigma, els.rngChromaBoost].forEach((el) => {
+  if (!el) return;
   el.addEventListener('input', () => {
     syncLabels();
     scheduleLiveCompute(45);
